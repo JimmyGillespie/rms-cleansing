@@ -1,0 +1,6 @@
+streamlit>=1.40,<1.50
+tornado
+pandas
+numpy
+openpyxl
+requests
