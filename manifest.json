@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "locale": "en_US.UTF-8",
+  "metadata": {
+    "appmode": "python-streamlit",
+    "entrypoint": "app.py"
+  },
+  "python": {
+    "version": "3.11.9",
+    "package_manager": {
+      "name": "pip",
+      "version": "25.3",
+      "package_file": "requirements.txt"
+    }
+  },
+  "files": {
+    ".streamlit/config.toml": {
+      "checksum": "2a198cca85c9384e8f8a17ad58fdcd4d"
+    },
+    "app.py": {
+      "checksum": "adec2d15766a94bf0c5132403bac5fc8"
+    },
+    "requirements.txt": {
+      "checksum": "95a2da4d277c84d6f2b2f793fc1975a4"
+    }
+  },
+  "environment": {
+    "image": "amtprdacrk8s01.azurecr.io/content-pro-krb-r4.3.1-p3.11.9-q1.5.57-ubuntu2204:posit-connect-pkg-resources-fix.latest"
+  }
+}
