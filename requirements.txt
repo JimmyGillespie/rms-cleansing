@@ -1,6 +1,6 @@
-streamlit>=1.40,<1.50
-tornado
-pandas
+streamlit>=1.50,<1.57
+tornado>=6.0.3,!=6.5.0,<7
+pandas>=2.0,<3
 numpy
-openpyxl
-requests
+requests>=2.31
+openpyxl>=3.1
