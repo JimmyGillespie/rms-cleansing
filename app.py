@@ -4,12 +4,12 @@ RMS Cleansing
 =============
 Raw SOV in  ->  RMS-ready LOC and ACC files out.
 
-A single-file rebuild of the Excel/VBA "Cleansing Tool".  Flow:  Upload -> Review -> Results -> Export.
-Everything the app learns (column mappings, construction / occupancy / roof codes, geocodes, your default settings)
+A single-file rebuild of the Excel/VBA "Cleansing Tool".  Flow:  Upload -> Review -> Check & fix -> Export.
+Everything the app learns (column mappings, construction / occupancy / roof codes, geocodes, presets, export history)
 is kept in the Library, a small JSON file in STORE_DIR.
 
 Environment variables (all optional):
-    STORE_DIR     folder that survives restarts (library, geocode cache)
+    STORE_DIR     folder that survives restarts (library, geocode cache, export history)
     LI_API_KEY    Moody's RMS Location Intelligence key (only for the optional geocoder)
     RMS_HOST      default api-euw1.rms.com
     SSL_VERIFY    set to 0 behind a corporate proxy that breaks certificates
@@ -27,6 +27,7 @@ import re
 import tempfile
 import time
 import unicodedata
+import uuid
 import zipfile
 import zlib
 from pathlib import Path
@@ -35,7 +36,35 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-BUILD = "rms-cleansing-v2-20261130"
+# ----------------------------------------------------------------------------------------------------------------------
+# Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
+# The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
+# ----------------------------------------------------------------------------------------------------------------------
+APP_VERSION = "2.1.0"
+APP_DATE = "2026-11-30"
+CHANGELOG = [
+    ("2.1.0", "2026-11-30", [
+        "Check & fix: every error and warning now has a plain-English explanation, one-click fixes and an editable table of the affected rows.",
+        "Corrections you make are kept, listed, can be undone one by one, and are written to the review workbook.",
+        "Warnings can be accepted with a note; accepted warnings no longer count against the account and are recorded in the workbook.",
+        "Line-of-business presets: 'Commercial Auto (APD)' applies the default construction 44 / occupancy 0, fixed 25,000 value, 750 deductible, "
+        "year-built cap, SS/FF copies and the other rules found in the APD examples. 'Property / general' is unchanged. Save your own presets.",
+        "Instructions page (quick start, how each page works, every check explained) and a Version history tab.",
+        "Export history in the Library, plus an automatic comparison with the last export of the same account.",
+        "Fixed: Premium is no longer summed across look-alike columns (Colprem, PolicyPrem). Fill blanks down for merged-cell SOVs. "
+        "ZIP 99999 treated as blank. Canadian postcodes set the country to CA. USERID1 limited to 29 characters. DESIGNCODE and USERDEF3 main/SS/FF on SS/FF copies.",
+    ]),
+    ("2.0.0", "2026-11-30", [
+        "New flow: Upload, Review, Results, Export. Review is the working screen and shows only what needs attention.",
+        "Mapping by exception, header matching that ignores case, punctuation and years, and learning from last year's cleansed file.",
+        "Totals rows left out automatically. Blanket amount spreading. 35 checks ported from the Excel tool's sanity rules.",
+        "Data Assumptions sheet in the same layout as the Excel template.",
+    ]),
+    ("1.0.0", "2026-11-27", [
+        "First version: upload, column mapping, construction and occupancy codes, LOC and ACC export, optional RMS geocoder.",
+    ]),
+]
+BUILD = f"rms-cleansing-v{APP_VERSION}-{APP_DATE.replace('-', '')}"
 APP_TITLE = "RMS Cleansing"
 NOW_YEAR = dt.date.today().year
 LOCNAME_MAX = 100          # limit used by the old tool's sanity rule
@@ -88,9 +117,9 @@ FIELDS = [
     ("USERID2", "User ID 2", "Other", "text", "first", "Passed through."),
     ("USERTXT1", "User text 1", "Other", "text", "first", "Passed through."),
     ("USERTXT2", "User text 2", "Other", "text", "first", "Passed through."),
-    ("Firm", "Firm", "Other", "text", "first", "Kept in the working sheet."),
-    ("UwOfc", "Underwriting office", "Other", "text", "first", "Kept in the working sheet."),
-    ("ProgName", "Program", "Other", "text", "first", "Kept in the working sheet."),
+    ("Firm", "Firm", "Other", "text", "first", "Used to build USERID1."),
+    ("UwOfc", "Underwriting office", "Other", "text", "first", "Used to build USERID1."),
+    ("ProgName", "Program", "Other", "text", "first", "Used to build USERID1."),
 ]
 FIELD_BY_KEY = {f[0]: f for f in FIELDS}
 NOT_USED = "- not used -"
@@ -123,6 +152,11 @@ def to_field_key(legacy):
     return LABEL_TO_KEY.get(legacy.lower(), "")
 
 
+# Headers of the Auto (APD) SOV that the library should recognise as "known, not needed" so Auto SOVs map with no clicks
+KNOWN_UNUSED_HEADERS = ["Policyid", "DateCanc", "Make", "Model", "CollDed", "CompDed", "CostNewStatedAmt", "Colprem", "PolicyPrem", "producttype",
+                        "VehicleType", "transcode", "InsZip", "UwOfcName", "ProgId", "FacRe", "PolicySource", "ReportDate", "EOMDate", "megaregion",
+                        "region", "RenewalFlag", "agtid", "unitnum"]
+
 # RMS location (LOC) export layout - same order as the template's Config sheet
 LOC_COLUMNS = ("ACCNTNUM ADDRMATCH LOCNUM LOCNAME ADDRESSNUM STREETNAME POSTALCODE CITYCODE CITY COUNTYCODE COUNTY STATECODE STATE "
                "CRESTA CNTRYSCHEME CNTRYCODE BLDGSCHEME BLDGCLASS OCCSCHEME OCCTYPE INCEPTDATE EXPIREDATE LATITUDE LONGITUDE "
@@ -136,25 +170,87 @@ for _p, _n, _i in PERILS:
 LOC_COLUMNS += ["DESIGNCODE"] + [p + "SITELIM" for p, _, _ in PERILS]
 PERIL_COLS = [p + s for p, _, _ in PERILS for s in PERIL_SUFFIXES] + [p + "SITELIM" for p, _, _ in PERILS]
 
+# Compact layouts used by the existing APD files (locexp_APDQ1_26.txt / accexp_APDQ1_26.txt): same columns, same order
+APD_LOC_COLUMNS = ("ACCNTNUM LOCNUM LOCNAME INCEPTDATE EXPIREDATE STREETNAME CITY STATE COUNTY POSTALCODE LATITUDE LONGITUDE CNTRYSCHEME CNTRYCODE NUMBLDGS NUMSTORIES FLOORAREA USERID1 USERID2 USERTXT1 USERTXT2 BLDGSCHEME BLDGCLASS OCCSCHEME OCCTYPE YEARBUILT EQCV1VAL EQCV2VAL EQCV3VAL EQCV3POI EQSITEDED EQCOMBINEDDED EQCV1VCUR EQCV2VCUR EQCV3VCUR EQSITEDCUR EQCOMBINEDDCUR WSCV1VAL WSCV2VAL WSCV3VAL WSCV3POI WSSITEDED WSCOMBINEDDED WSCV1VCUR WSCV2VCUR WSCV3VCUR WSSITEDCUR WSCOMBINEDDCUR TOCV1VAL TOCV2VAL TOCV3VAL TOCV3POI TOSITEDED TOCOMBINEDDED TOCV1VCUR TOCV2VCUR TOCV3VCUR TOSITEDCUR TOCOMBINEDDCUR FLCV1VAL FLCV2VAL FLCV3VAL FLCV3POI FLSITEDED FLCOMBINEDDED FLCV1VCUR FLCV2VCUR FLCV3VCUR FLSITEDCUR FLCOMBINEDDCUR FRCV1VAL FRCV2VAL FRCV3VAL FRCV3POI FRSITEDED FRCOMBINEDDED FRCV1VCUR FRCV2VCUR FRCV3VCUR FRSITEDCUR FRCOMBINEDDCUR EQSLINS DESIGNCODE").split()
+APD_ACC_COLUMNS = ("ACCNTNUM ACCNTNAME USERDEF1 USERDEF2 USERDEF3 USERTXT2 UWRITRNAME BRANCHNAME LOBNAME CEDANTID CEDANTNAME POLICYNUM POLICYTYPE POLICYSTAT INCEPTDATE EXPIREDATE BLANPREAMT BLANPRECUR UNDCOVAMT UNDCOVCUR PARTOF PARTOFCUR BLANLIMAMT BLANLIMCUR BLANDEDAMT BLANDEDCUR MINDEDAMT MINDEDCUR MAXDEDAMT MAXDEDCUR").split()
+
 ACC_COLUMNS = ("ACCNTNUM ACCNTNAME USERDEF1 USERDEF2 USERDEF3 USERTXT1 USERTXT2 LOBNAME CEDANTID CEDANTNAME UWRITRNAME BRANCHNAME "
                "POLICYNUM POLICYTYPE POLICYSTAT INCEPTDATE EXPIREDATE BLANPREAMT BLANPRECUR UNDCOVAMT UNDCOVCUR PARTOF PARTOFCUR "
                "BLANLIMAMT BLANLIMCUR BLANDEDAMT BLANDEDCUR MINDEDAMT MINDEDCUR MAXDEDAMT MAXDEDCUR").split()
 
+# ----------------------------------------------------------------------------------------------------------------------
+# Settings and line-of-business presets
+# ----------------------------------------------------------------------------------------------------------------------
 DEFAULTS = {
+    "preset": "Property / general",
     "currency": "USD", "country_default": "US", "dayfirst": False, "date_out": "%m/%d/%Y",
-    "year_format": "year", "unknown_year": "0", "strip_unit_words": True, "zip5": True,
+    "year_format": "year", "unknown_year": "0", "year_cap": 0, "strip_unit_words": True, "address_clean": "full", "zip5": True,
+    "export_format": "csv", "export_layout": "full",
     "peril_EQ": True, "peril_WS": True, "peril_TO": True, "peril_FL": True, "peril_FR": True,
     "blank_means_covered": True, "bi_months": 12,
     "ded_mode": "column", "ded_fixed": 0.0, "sitelim_mode": "none", "limit_as_building": True,
-    "premium_basis": "sum", "locnum_mode": "auto", "userid1_from_extras": True,
+    "value_mode": "sov", "fixed_value": 0.0,
+    "use_default_codes": False, "default_con": "0", "default_occ": "0",
+    "premium_basis": "sum", "locnum_mode": "auto", "locname_prefix": False,
+    "userid1_from_extras": True, "userid1_max": 29, "loc_constants": {}, "lob_rule": {}, "acc_usertxt2_chars": 0,
+    "fill_down": [], "fix_territories": False,
     "cedant_name": "AmTrust", "cedant_id": "1", "blanket_limit": "1",
-    "unknown_con": "0", "unknown_occ": "0",
-    "drop_duplicates": False, "prorate": False, "exclude_rows": "",
-    "blanket_amt": 0.0, "blanket_on": "Building", "blanket_basis": "Building",
-    "auto_totals": True, "ss_ff": False,
+    "unknown_con": "0", "unknown_occ": "0", "ss_ff": False,
+    # per-account choices (never part of a preset or your saved defaults)
+    "drop_duplicates": False, "prorate": False, "exclude_rows": "", "blanket_amt": 0.0, "blanket_on": "Building", "blanket_basis": "Building",
+    "auto_totals": True,
 }
-PREF_KEYS = [k for k in DEFAULTS if k not in ("exclude_rows", "drop_duplicates", "prorate", "blanket_amt", "ss_ff", "auto_totals")]
+PER_ACCOUNT_KEYS = ("exclude_rows", "drop_duplicates", "prorate", "blanket_amt", "blanket_on", "blanket_basis", "auto_totals")
+PRESET_KEYS = [k for k in DEFAULTS if k not in PER_ACCOUNT_KEYS and k != "preset"]
 PROJECT_DEFAULTS = {"name": "", "period": "", "lob": "", "prepared_by": "", "checked_by": "", "inception": "", "expiry": "", "notes": ""}
+
+PRESET_GENERAL = "Property / general"
+PRESET_AUTO = "Commercial Auto (APD)"
+BUILTIN_PRESETS = {
+    PRESET_GENERAL: {},
+    PRESET_AUTO: {
+        # Every vehicle is a "location" with a fixed value, the RMS automobile construction class and unknown occupancy.
+        "use_default_codes": True, "default_con": "44", "default_occ": "0", "cedant_name": "Amtrust",
+        "value_mode": "fixed", "fixed_value": 25000.0,
+        "ded_mode": "fixed", "ded_fixed": 750.0,
+        "year_format": "legacy", "strip_unit_words": False, "address_clean": "light", "export_format": "txt", "export_layout": "apd",
+        "locnum_mode": "global", "locname_prefix": True,
+        "ss_ff": True,
+        "loc_constants": {"USERID2": "Amt_auto", "USERTXT1": "Auto", "USERTXT2": "Auto", "NUMSTORIES": "0", "FLOORAREA": "0",
+                          "EQSLINS": "1", "DESIGNCODE": "1"},
+        "acc_usertxt2_chars": 3,
+        "lob_rule": {"field": "UwOfc", "values": ["10", "23"], "yes": "ComAuto_Programs", "no": "ComAuto"},
+        "fill_down": [],
+    },
+}
+PRESET_HELP = {
+    PRESET_GENERAL: "Everything comes from the SOV. Construction and occupancy are matched to RMS codes and reviewed.",
+    PRESET_AUTO: "Vehicles are locations. Construction 44 and occupancy 0 are used for every row (no review needed), value 25,000 and deductible 750 per vehicle, "
+                 "year built written as 01/01/yyyy, address text kept as it is (no punctuation stripping), LOCNUM runs across the file, LOCNAME = number_VIN, "
+                 "USERID2 Amt_auto, LOB ComAuto (ComAuto_Programs for offices 10 and 23), storm-surge and fire-following copies, tab-delimited .txt files.",
+}
+
+
+def apply_preset(S: dict, name: str, presets: dict | None = None) -> dict:
+    """Reset every preset-controlled setting to its default, then lay the preset on top. Per-account choices are kept."""
+    p = (presets or {}).get(name) or BUILTIN_PRESETS.get(name) or {}
+    for k in PRESET_KEYS:
+        v = DEFAULTS[k]
+        S[k] = json.loads(json.dumps(v)) if isinstance(v, (dict, list)) else v
+    for k, v in p.items():
+        if k in PRESET_KEYS:
+            S[k] = json.loads(json.dumps(v)) if isinstance(v, (dict, list)) else v
+    S["preset"] = name
+    return S
+
+
+def detect_preset(columns) -> str:
+    """Suggest a preset from the SOV's headers."""
+    low = {canon_key(c) for c in columns}
+    if "vin" in low or ("modelyr" in low and "costnewstatedamt" in low):
+        return PRESET_AUTO
+    return PRESET_GENERAL
+
 
 # ----------------------------------------------------------------------------------------------------------------------
 # Text helpers
@@ -170,6 +266,7 @@ _TRANSLIT = {"ß": "ss", "æ": "ae", "Æ": "AE", "ø": "o", "Ø": "O", "œ": "oe
 _UNIT_WORDS = re.compile(r"\b(SUITE|UNIT|FLOOR|BUILDING|BLDG|BLGD)\b", re.I)
 _PO_BOX = re.compile(r"\bP\s*\.?\s*O\s*\.?\s*BOX\b", re.I)
 _WS = re.compile(r"\s+")
+_YEAR = re.compile(r"(19|20)\d{2}")
 
 
 def strip_accents(s: str) -> str:
@@ -215,9 +312,6 @@ def clean_header(h: str) -> str:
     for c in SPECIAL_REMOVE + "&/":
         h = h.replace(c, "")
     return _WS.sub(" ", h).strip()
-
-
-_YEAR = re.compile(r"(19|20)\d{2}")
 
 
 def canon_key(h: str) -> str:
@@ -287,7 +381,8 @@ def _now():
     return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-SECTIONS = ("col_map", "con", "occ", "sec", "geo", "prefs")
+SECTIONS = ("col_map", "con", "occ", "sec", "geo", "prefs", "presets", "history")
+HISTORY_MAX = 500
 
 
 class Library:
@@ -337,11 +432,13 @@ class Library:
     def _fresh(self):
         s = seed()
         on = "seed"
-        d = {"v": self.VERSION, "created": _now(), "col_map": {}, "con": {}, "occ": {}, "sec": {}, "geo": {}, "prefs": {}}
+        d = {"v": self.VERSION, "created": _now(), "col_map": {}, "con": {}, "occ": {}, "sec": {}, "geo": {}, "prefs": {}, "presets": {}, "history": {}}
         for orig, tpl in s["col_map"]:
             k = to_field_key(tpl)
             if k:
                 d["col_map"][canon_key(orig)] = {"f": k, "o": orig, "by": on, "on": on}
+        for h in KNOWN_UNUSED_HEADERS:
+            d["col_map"].setdefault(canon_key(h), {"f": "-", "o": h, "by": on, "on": on})
         for desc, code in s["con_map"]:
             d["con"][norm_desc(desc)] = {"c": code, "d": desc, "by": on, "on": on}
         for desc, code in s["occ_map"]:
@@ -367,10 +464,11 @@ class Library:
             self.save(merge=False)
         for k in SECTIONS:
             d.setdefault(k, {})
-        # v1 libraries keyed headers by clean_header().lower() - re-key by canon_key so punctuation never matters
-        if d.get("v", 1) < 2:
+        if d.get("v", 1) < 2:           # v1 keyed headers by clean_header().lower() - re-key by canon_key
             d["col_map"] = {canon_key(e.get("o", k)): e for k, e in d["col_map"].items()}
             d["v"] = 2
+        for h in KNOWN_UNUSED_HEADERS:  # libraries created before 2.1.0 gain the known Auto headers without touching your own entries
+            d["col_map"].setdefault(canon_key(h), {"f": "-", "o": h, "by": "seed", "on": "seed"})
         return d
 
     def _merge_from_disk(self):
@@ -392,6 +490,10 @@ class Library:
         try:
             if merge:
                 self._merge_from_disk()
+            hist = self.d.get("history", {})
+            if len(hist) > HISTORY_MAX:
+                for k in sorted(hist)[:len(hist) - HISTORY_MAX]:
+                    hist.pop(k, None)
             payload = json.dumps(self.d, ensure_ascii=False, separators=(",", ":"))
             tmp = self.file.with_suffix(".tmp")
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -446,8 +548,31 @@ class Library:
         return n
 
     def save_prefs(self, S: dict):
-        self.d["prefs"] = {k: S[k] for k in PREF_KEYS if k in S}
+        self.d["prefs"] = {k: S[k] for k in PRESET_KEYS if k in S}
         self.save()
+
+    def save_preset(self, name: str, S: dict):
+        self.d["presets"][name] = {"settings": {k: S[k] for k in PRESET_KEYS if k in S}, "by": _who(), "on": _now()}
+        self.save()
+
+    def delete_preset(self, name: str):
+        self.d["presets"].pop(name, None)
+        self.save(merge=False)
+
+    def presets(self) -> dict:
+        """All presets by name: built-ins first, then your saved ones."""
+        out = {k: dict(v) for k, v in BUILTIN_PRESETS.items()}
+        for k, v in self.d["presets"].items():
+            out[k] = v["settings"]
+        return out
+
+    def log_export(self, entry: dict):
+        key = dt.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6]
+        self.d["history"][key] = {**entry, "on": _now(), "by": _who(), "app": APP_VERSION}
+        self.save()
+
+    def history(self) -> list:
+        return [dict(v, id=k) for k, v in sorted(self.d["history"].items(), reverse=True)]
 
     # -- lookups ---------------------------------------------------------------------------------------------------
     def col_match(self, header: str):
@@ -558,7 +683,6 @@ class Library:
                     return i, cells
             return None, None
 
-        # this app's workbook
         if "mapping" in names:
             rows = grid(names["mapping"])
             i, cells = header_pos(rows, ["sovcolumn", "field"])
@@ -582,7 +706,6 @@ class Library:
                             code = cell_str(r[c_])
                             self.d[kind][norm_desc(str(r[d_]))] = {"c": code, "d": str(r[d_]).strip(), "by": "renewal", "on": _now()}
                             out["construction" if kind == "con" else "occupancy"] += 1
-        # old Excel template
         for key in ("column_mapping", "column mapping"):
             if key in names:
                 rows = grid(names[key])
@@ -714,7 +837,7 @@ def parse_year(x):
     if not s or s.upper() in ("N/A", "NA", "0", "UNKNOWN", "UNK"):
         return None
     s = " ".join(t for t in s.split() if "%" not in t)
-    years = [int(y) for y in re.findall(r"(?<!\d)(1[0-9]{3}|20[0-9]{2})(?!\d)", s) if 1000 <= int(y) <= NOW_YEAR]
+    years = [int(y) for y in re.findall(r"(?<!\d)(1[0-9]{3}|20[0-9]{2})(?!\d)", s) if 1000 <= int(y) <= NOW_YEAR + 1]
     return min(years) if years else None
 
 
@@ -778,6 +901,7 @@ def parse_sprinkler(x):
 
 
 EXCLUDED_TOKENS = {"Y", "YES", "TRUE", "1", "EXCLUDED", "EXCL", "EXCLUDE", "X"}
+_CA_POSTAL = re.compile(r"^[A-Za-z]\d[A-Za-z][ -]?\d[A-Za-z]\d$")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -798,7 +922,7 @@ SYNONYMS = [
     ("State_Description", r"^(state|st|province|state code|state abbreviation|state abbr|ins st)$|\bstate\b|\bprovince\b"),
     ("TIV_Description", r"^(tiv|total insured value|total insured values|total tiv|total value|tsi|total sum insured|total limit)$"),
     ("No of Buildings description", r"(no|num|number|count|#)\s*(of)?\s*(building|bldg)s?\b|\b(building|bldg)s? (count|no|num)\b|^bldgs$|^buildings$|^risk count$"),
-    ("Yearbuilt description", r"(year|yr)\s*(of\s*)?(built|construction|constr)|\bbuilt\b|yrbuilt|\byoc\b|\byb\b|construction year"),
+    ("Yearbuilt description", r"(year|yr)\s*(of\s*)?(built|construction|constr)|\bbuilt\b|yrbuilt|\byoc\b|\byb\b|construction year|model ?(year|yr)"),
     ("YearUpgrade description", r"(upgrad|renovat|remodel|updated?|retrofit).*(year|yr)|(year|yr).*(upgrad|renovat|remodel|update)"),
     ("FloorArea_Description", r"\barea\b|sq ?\.? ?f(ee)?t|square (feet|foot|footage)|sqft|\bsf\b|footage"),
     ("No of stories description", r"stor(y|ies|eys?)|\bfloors?\b|no of floors"),
@@ -813,13 +937,13 @@ SYNONYMS = [
     ("Building Value", r"(building|bldg|structure|real property|replacement cost|\brcv\b).*(value|limit|amount|tiv|rcv|cost|\$)|^(building|bldg|buildings)$"),
     ("Construction Description", r"construct|\bconst\b|\bcons\b|frame type|building type|\bconstr\b"),
     ("Occupancy Description", r"occup|\buse\b|class description|business type|type of business|operations"),
-    ("Premium", r"prem"),
+    ("Premium", r"^(total |annual |gross |net |policy |written )?(premium|prem)( amount| amt)?$"),
     ("Deductible", r"deduct|\bded\b|^ded\d*$"),
     ("Limit", r"^(limit|policy limit|site limit|loss limit)$"),
     ("LOB", r"^(lob|line of business)$|\blob\b"),
     ("ACCNTNAME", r"(insured|account|named insured|client|customer)\s*name|^insured$"),
     ("LOCNUM", r"^(loc|location|bldg|building|site|risk|premises?|prem|row|item)\s*\.?\s*(no|num|number|id|#)\.?$|locnum|^(location|loc) ?#$|^(unique ?id|uid|id)$|^(loc|location|bldg|building) ?#"),
-    ("Location Name description", r"(loc|location|premises?|property|site|risk|building|bldg)\s*(name|description|desc)$|^name$"),
+    ("Location Name description", r"(loc|location|premises?|property|site|risk|building|bldg)\s*(name|description|desc)$|^name$|^vin$|vehicle identification"),
     ("Street_Description", r"\b(street|address|addr|address1|address 1)\b"),
     ("ACCNTNUM", r"^(policy|pol|account|acct|contract)\s*(nbr|no|num|number|id|ref|reference|#)?$|^policy (nbr|no|num|number)$"),
 ]
@@ -837,7 +961,7 @@ def suggest_mapping(columns: list, lib: Library):
             continue
         k, how = lib.col_match(c)
         if k == "-":                                   # remembered as "not used"
-            out[c] = ("", "Library" if how == "Library" else "")
+            out[c] = ("", how)
         elif k:
             out[c] = (k, how)
             if k not in _MULTI_OK:
@@ -1064,6 +1188,7 @@ def read_sov(data: bytes, name: str, sheets: list, header_override: int | None =
         frames.append(df)
         info.append({"sheet": sh, "header_row": hi + 1, "rows": len(df), "cols": df.shape[1] - 1})
     df = pd.concat(frames, ignore_index=True, sort=False).fillna("") if len(frames) > 1 else frames[0]
+    df.insert(0, "_id", np.arange(len(df)))
     return df, info
 
 
@@ -1080,6 +1205,163 @@ def parse_row_list(text: str) -> set:
         elif part.isdigit():
             out.add(int(part))
     return out
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# The checks: one catalog feeds the QC, the Fix panel and the Instructions page, so they cannot drift apart.
+#   fields  = what the user can edit for the affected rows (EDIT_FIELDS keys)
+#   actions = one-click fixes   kinds: setting | exclude | set_field | expiry_plus_1y | fill_down | default_code | goto
+# ----------------------------------------------------------------------------------------------------------------------
+EDIT_FIELDS = {   # key -> (label, working-table column, kind)
+    "ACCNTNUM": ("Policy", "ACCNTNUM", "text"), "LOCNUM": ("Loc no.", "LOCNUM", "text"),
+    "Street_Description": ("Street", "Street (SOV)", "text"), "City_Description": ("City", "City (SOV)", "text"),
+    "State_Description": ("State", "State (SOV)", "text"), "Postalcode_Original": ("ZIP", "ZIP (SOV)", "text"),
+    "Country Description": ("Country", "Country (SOV)", "text"), "Lat": ("Latitude", "LAT", "num"), "Long": ("Longitude", "LON", "num"),
+    "Building Value": ("Building", "Building", "num"), "Content Value": ("Contents", "Contents", "num"), "BI Value": ("BI", "BI", "num"),
+    "Premium": ("Premium", "Premium", "num"),
+    "Yearbuilt description": ("Year built", "Year built (SOV)", "text"), "No of stories description": ("Stories", "Stories (SOV)", "text"),
+    "FloorArea_Description": ("Floor area", "Floor area (SOV)", "text"),
+    "Incep_Description": ("Inception", "Inception (SOV)", "text"), "Exp_Description": ("Expiry", "Expiry (SOV)", "text"),
+    "BLDGCLASS": ("Construction code", "BLDGCLASS", "code:con"), "OCCTYPE": ("Occupancy code", "OCCTYPE", "code:occ"),
+}
+_VALS = ["Building Value", "Content Value", "BI Value"]
+_ADDR = ["Street_Description", "City_Description", "State_Description", "Postalcode_Original"]
+_DATES = ["Incep_Description", "Exp_Description"]
+
+# id: (severity, name, what it means, how to fix, editable fields, one-click actions)
+CHECKS = {
+    "Q01": ("Critical", "Street address or coordinates mapped",
+            "No column is mapped to the street address or to latitude and longitude, so RMS cannot place the locations.",
+            "Map the street address column in Review > Columns.", [], [{"kind": "goto", "label": "Go to Review", "page": "Review"}]),
+    "Q02": ("Critical", "Policy number on every row",
+            "A row has no policy number, so it cannot be grouped into the ACC file.",
+            "Fill the blank from the row above (usual with merged cells in Excel), or type the policy number.", ["ACCNTNUM"],
+            [{"kind": "fill_down", "label": "Fill blanks from the row above", "fields": ["ACCNTNUM"]}]),
+    "Q03": ("Critical", "Location number unique within each policy",
+            "Two rows of the same policy share a location number. RMS rejects duplicate location numbers.",
+            "Renumber the locations automatically, or edit the numbers.", ["LOCNUM"],
+            [{"kind": "setting", "label": "Renumber 1, 2, 3 within each policy", "set": {"locnum_mode": "sequential"}}]),
+    "Q04": ("Critical", "Policy dates present and readable",
+            "The inception or expiry date is blank or is not a date the app can read.",
+            "Fill the dates from the row above, check the day/month order, or type the dates as yyyy-mm-dd.", _DATES,
+            [{"kind": "fill_down", "label": "Fill blank dates from the row above", "fields": _DATES},
+             {"kind": "setting", "label": "Read the SOV dates as day first (UK)", "set": {"dayfirst": True}}]),
+    "Q05": ("Critical", "Expiry is after inception",
+            "The expiry date is on or before the inception date.", "Correct the dates, or set the expiry to one year after the inception.", _DATES,
+            [{"kind": "expiry_plus_1y", "label": "Set expiry to inception + 1 year"}]),
+    "Q06": ("Warning", "Policy term is about 12 months",
+            "The policy is much shorter or longer than a year. Allowed, but often a typo or a short-term policy.",
+            "Check the dates. If the term is right, accept the warning.", _DATES, []),
+    "Q07": ("Warning", "One inception / expiry per policy",
+            "Rows of the same policy have different dates. The ACC file uses the first row's dates.",
+            "Use the same dates on every row of the policy, or accept the warning.", _DATES, []),
+    "Q08": ("Critical", "Coverage values numeric and not negative",
+            "A building, contents or BI value is text (for example 'TBD') or negative.", "Type the correct number.", _VALS, []),
+    "Q09": ("Warning", "Location has a value",
+            "The location's total value is zero, so it adds nothing to the modelled loss.", "Type a value, or leave the row out.", _VALS,
+            [{"kind": "exclude", "label": "Leave these rows out"}]),
+    "Q10": ("Critical", "Rows with values but no address (totals rows?)",
+            "These rows have a value but no address or coordinates. They are usually totals or notes and would double count the TIV.",
+            "Leave them out, spread their value over the other locations, or add an address.", _ADDR,
+            [{"kind": "exclude", "label": "Leave these rows out"},
+             {"kind": "setting", "label": "Leave out and spread their value over the other locations", "set": {"prorate": True}}]),
+    "Q11": ("Warning", "Address is geocodable (street + ZIP, or city + state)",
+            "There is not enough to place the location. It needs a street plus ZIP, or a street plus city and state.", "Add the missing parts.", _ADDR, []),
+    "Q12": ("Critical", "US state recognised", "The state is not a US state code or name.", "Type the 2-letter state code.", ["State_Description"], []),
+    "Q13": ("Warning", "Country recognised", "The country is not recognised.", "Type the country name or 2-letter code.", ["Country Description"], []),
+    "Q14": ("Warning", "US ZIP is 5 digits", "A US ZIP code is not 5 digits.", "Type the 5-digit ZIP.", ["Postalcode_Original"], []),
+    "Q15": ("Warning", "PO Box addresses",
+            "A PO Box cannot be placed on a building; it usually geocodes to the post office.",
+            "Replace with the physical address if you have it, otherwise accept the warning.", _ADDR, []),
+    "Q16": ("Critical", "Latitude / longitude valid",
+            "A coordinate is out of range, is 0 / 0, or is not a number. It is ignored in the files until fixed.",
+            "Correct it, or clear it so RMS geocodes the address.", ["Lat", "Long"],
+            [{"kind": "set_field", "label": "Clear these coordinates", "fields": ["Lat", "Long"], "value": ""}]),
+    "Q17": ("Info", "Coordinates supplied", "No coordinates were supplied. RMS geocodes the address when it imports.",
+            "Nothing needed. Use Coordinates (optional) to look them up first.", ["Lat", "Long"], []),
+    "Q18": ("Warning", "Year built plausible", "The year is before 1752, in the future, or the cell holds text with no year in it.",
+            "Type a 4-digit year, or set it to unknown.", ["Yearbuilt description"],
+            [{"kind": "set_field", "label": "Set to unknown", "fields": ["Yearbuilt description"], "value": ""}]),
+    "Q19": ("Info", "Year built known", "The year built is unknown. It is written as the unknown year in Settings.", "Add the year if you have it.",
+            ["Yearbuilt description"], []),
+    "Q20": ("Critical", "Stories 160 or fewer", "The number of stories is higher than any building in the world.", "Correct the number.",
+            ["No of stories description"], [{"kind": "set_field", "label": "Set to unknown", "fields": ["No of stories description"], "value": ""}]),
+    "Q21": ("Warning", "Stories 25 or fewer", "More than 25 stories is unusual.", "Check the number. If it is right, accept the warning.",
+            ["No of stories description"], []),
+    "Q22": ("Critical", "Floor area 15 million sq ft or less", "The floor area is larger than any single building.",
+            "Check the unit (sq ft, not sq m or acres).", ["FloorArea_Description"],
+            [{"kind": "set_field", "label": "Set to unknown", "fields": ["FloorArea_Description"], "value": ""}]),
+    "Q23": ("Warning", "Construction mapped to an RMS code",
+            "These locations have no construction match, so RMS uses the unknown code and the modelled loss is less reliable.",
+            "Pick a code per row, or set them all to one code.", ["BLDGCLASS"], [{"kind": "default_code", "label": "Set all of these to", "field": "BLDGCLASS"}]),
+    "Q24": ("Warning", "Occupancy mapped to an ATC code",
+            "These locations have no occupancy match, so RMS uses the unknown code.",
+            "Pick a code per row, or set them all to one code.", ["OCCTYPE"], [{"kind": "default_code", "label": "Set all of these to", "field": "OCCTYPE"}]),
+    "Q25": ("Info", "Location name 100 characters or fewer", "The location name is longer than 100 characters and is trimmed.", "Nothing needed.", [], []),
+    "Q26": ("Warning", "Computed TIV matches TIV stated in the SOV",
+            "The total of the value columns differs from the SOV's own TIV column by more than 0.5%.", "Check which value columns are mapped, or the values.", _VALS, []),
+    "Q27": ("Warning", "Premium not negative", "The premium is negative.", "Check the premium.", ["Premium"], []),
+    "Q28": ("Warning", "Policy number 20 characters or fewer", "The policy number is long and may be truncated by RMS.", "Shorten it if you can.", ["ACCNTNUM"], []),
+    "Q29": ("Warning", "Only a BI value (no building or contents)", "The location has business income but no property value.",
+            "Check the values.", _VALS, []),
+    "Q30": ("Warning", "Mobile home TIV over $5m", "A mobile home above $5m is unusual.", "Check the construction and the values.",
+            ["BLDGCLASS"] + _VALS, []),
+    "Q31": ("Warning", "Mobile home with an unusual occupancy", "Mobile homes are normally residential, lodging, office or school.",
+            "Check the construction and occupancy.", ["BLDGCLASS", "OCCTYPE"], []),
+    "Q32": ("Warning", "Single-family building over $2m", "A single-family home above $2m is unusual.", "Check the occupancy and the values.",
+            ["OCCTYPE"] + _VALS, []),
+    "Q33": ("Warning", "Single-family with more than 5 stories", "A single-family home that tall is unusual.", "Check the occupancy and the stories.",
+            ["OCCTYPE", "No of stories description"], []),
+    "Q34": ("Warning", "Caribbean state (PR, VI) with country US",
+            "Puerto Rico and the US Virgin Islands have their own country codes in RMS.", "Let the app set the country to PR or VI.", ["Country Description"],
+            [{"kind": "setting", "label": "Set the country to PR / VI automatically", "set": {"fix_territories": True}}]),
+    "Q35": ("Warning", "Top 10 locations by TIV are complete",
+            "The ten biggest locations drive the loss. They should have construction, occupancy, year, stories, floor area and coordinates.",
+            "Fill in what is missing for these ten.", ["BLDGCLASS", "OCCTYPE", "Yearbuilt description", "No of stories description", "FloorArea_Description", "Lat", "Long"], []),
+}
+
+
+def apply_edits(raw: pd.DataFrame, mapping: dict, edits: dict | None, S: dict):
+    """Row-level corrections and fill-down are applied to a copy of the SOV, so everything downstream (cleansing, checks, files) just sees the fixed data.
+    -> raw2, mapping2, log (for the workbook), code_edits (construction / occupancy overrides by row id)"""
+    raw = raw.copy()
+    mapping = dict(mapping)
+    log, code_edits = [], {}
+    for fk in S.get("fill_down") or []:
+        cols = [c for c, k in mapping.items() if k == fk and c in raw.columns]
+        if cols:
+            c = cols[0]
+            raw[c] = raw[c].replace("", np.nan).ffill().fillna("")
+    if not edits:
+        return raw, mapping, log, code_edits
+    pos = {int(i): j for j, i in enumerate(raw["_id"])}
+    for rid, d in edits.items():
+        j = pos.get(int(rid))
+        if j is None:
+            continue
+        row_no = int(raw["_row"].iat[j])
+        for fk, val in d.items():
+            val = "" if val is None else str(val)
+            if fk in ("BLDGCLASS", "OCCTYPE"):
+                code_edits.setdefault(int(rid), {})[fk] = val
+                log.append({"Excel row": row_no, "Field": EDIT_FIELDS[fk][0], "SOV value": "", "New value": val})
+                continue
+            if fk not in FIELD_BY_KEY:
+                continue
+            cols = [c for c, k in mapping.items() if k == fk and c in raw.columns]
+            if not cols:
+                nc = f"[edit] {FIELD_BY_KEY[fk][1]}"
+                if nc not in raw.columns:
+                    raw[nc] = ""
+                mapping[nc] = fk
+                cols = [nc]
+            old = " | ".join(v for v in (raw[c].iat[j] for c in cols) if v)
+            raw.iat[j, raw.columns.get_loc(cols[0])] = val
+            if FIELD_BY_KEY[fk][4] in ("sum", "join", "list"):
+                for c in cols[1:]:
+                    raw.iat[j, raw.columns.get_loc(c)] = ""
+            log.append({"Excel row": row_no, "Field": FIELD_BY_KEY[fk][1], "SOV value": old, "New value": val})
+    return raw, mapping, log, code_edits
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -1105,8 +1387,18 @@ def combine_fields(raw: pd.DataFrame, mapping: dict) -> dict:
         if key and col in raw.columns and key in FIELD_BY_KEY:
             by_key.setdefault(key, []).append(col)
     W = {}
+    street_cols = by_key.get("Street_Description") or []
     for key, cols in by_key.items():
         comb = FIELD_BY_KEY[key][4]
+        if comb == "first" and len(cols) > 1 and street_cols and key in ("City_Description", "State_Description", "Postalcode_Original", "County_Description", "Country Description"):
+            # two columns for the same address part (e.g. policy State and insured InsSt): use the one in the same column family as the street
+            def fam(c, s0=canon_key(street_cols[0])):
+                a = canon_key(c)
+                n_ = 0
+                while n_ < min(len(a), len(s0)) and a[n_] == s0[n_]:
+                    n_ += 1
+                return -n_
+            cols = sorted(cols, key=fam)
         ser = [raw[c] for c in cols]
         if comb == "first":
             W[key] = first_nonblank(ser)
@@ -1167,21 +1459,25 @@ def exclusion_flag(W, key, n, blank_covered: bool):
     return ex
 
 
-def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library, overrides: dict | None = None) -> dict:
+def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library, overrides: dict | None = None,
+          edits: dict | None = None) -> dict:
     t0 = time.time()
     ov = overrides or {}
     S = {**DEFAULTS, **(S or {})}
+    if "_id" not in raw.columns:
+        raw = raw.assign(_id=np.arange(len(raw)))
+    raw, mapping, edit_log, code_edits = apply_edits(raw, mapping, edits, S)
     n_raw = len(raw)
 
-    # ---- 0. rows removed before anything else (user list, duplicates, non-modellable) ---------------------------------
+    # ---- 0. rows removed before anything else (user list, duplicates, totals, non-modellable) -------------------------
     W0 = combine_fields(raw, mapping)
     excl = parse_row_list(S.get("exclude_rows", ""))
     keep = ~raw["_row"].isin(excl)
     n_user_excluded = int((~keep).sum())
-    removed = {"user": sorted(int(x) for x in raw.loc[~keep, "_row"]), "dups": [], "nonmod": []}
+    removed = {"user": sorted(int(x) for x in raw.loc[~keep, "_row"]), "dups": [], "nonmod": [], "totals": []}
     n_dups = 0
     if S["drop_duplicates"]:
-        keys = [raw[c] for c in raw.columns if c not in ("_row", "SOV sheet")]
+        keys = [raw[c] for c in raw.columns if c not in ("_row", "_id", "SOV sheet")]
         dup = pd.concat(keys, axis=1).duplicated(keep="first") if keys else pd.Series(False, index=raw.index)
         dup = dup & keep
         n_dups = int(dup.sum())
@@ -1201,15 +1497,15 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     iv0, _, _ = _values(W0, "BI Value", n_raw)
     for s_ in (bv0, cv0, iv0):
         s_.index = raw.index
-    # totals-row detector: has value, no address / coordinates, and says "total" or has no policy number
-    total_rows = []
+    # totals-row detector: no address, and either says "total" or has no policy number and a value
     acc_in = W0["ACCNTNUM"] if "ACCNTNUM" in W0 else pd.Series("", index=raw.index)
-    txt_cols = [c for c in raw.columns if c not in ("_row", "SOV sheet")]
-    row_text = raw[txt_cols].fillna("").astype(str).agg(" ".join, axis=1) if len(raw) else pd.Series(dtype=str)
-    says_total = row_text.str.contains(r"\b(?:grand|sub)?\s*totals?\b", case=False, regex=True) if len(raw) else pd.Series(dtype=bool)
-    cand = nonmod & (((bv0 + cv0 + iv0) > 0) | says_total) & ((acc_in == "") | says_total)
+    txt_cols = [c for c in raw.columns if c not in ("_row", "_id", "SOV sheet")]
+    says_total = pd.Series(False, index=raw.index)
+    for c_ in txt_cols:                                                    # column by column: vectorised, no per-row work
+        says_total |= raw[c_].str.contains(r"\b(?:grand|sub)?\s*totals?\b", case=False, regex=True)
+    fixed_vals = S["value_mode"] == "fixed"
+    cand = nonmod & ((((bv0 + cv0 + iv0) > 0) & (not fixed_vals)) | says_total) & ((acc_in == "") | says_total)
     total_rows = [int(x) for x in raw.loc[cand, "_row"]]
-    removed["totals"] = []
     if S.get("auto_totals", True) and total_rows:
         is_tot = raw["_row"].isin(total_rows) & keep
         removed["totals"] = sorted(int(x) for x in raw.loc[is_tot, "_row"])
@@ -1236,15 +1532,17 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     acc = _acc_series(R, W, project)
     acc_missing = (acc == "") if "ACCNTNUM" in W else pd.Series(False, index=R.index)
     seq = acc.groupby(acc).cumcount() + 1
-    if "LOCNUM" in W and S["locnum_mode"] == "auto":
+    if S["locnum_mode"] == "global":
+        locnum = pd.Series(np.arange(1, n + 1), index=R.index).astype(str)
+    elif "LOCNUM" in W and S["locnum_mode"] == "auto":
         loc_in = uniq_map(W["LOCNUM"], lambda x: _WS.sub(" ", x).strip())
         locnum = loc_in.where(loc_in != "", seq.astype(str))
     else:
         locnum = seq.astype(str)
     dup_loc = pd.DataFrame({"a": acc, "l": locnum}).duplicated(keep=False)
     locname_raw = g("Location Name description")
-    locname = uniq_map(locname_raw, lambda x: clean_text(x)[:LOCNAME_MAX])
-    locname = locname.where(locname != "", locnum)
+    lnm = uniq_map(locname_raw, (lambda x: _WS.sub(" ", x).strip()) if S.get("address_clean") == "light" else clean_text)
+    locname = ((locnum + "_" + lnm).where(lnm != "", locnum) if S["locname_prefix"] else lnm.where(lnm != "", locnum)).str[:LOCNAME_MAX]
 
     # ---- 2. dates ----------------------------------------------------------------------------------------------------
     inc, inc_bad = date_series(g("Incep_Description"), S["dayfirst"])
@@ -1265,7 +1563,13 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     bad_vals = b_bad | c_bad | bi_bad
     neg_vals = (b < 0) | (c < 0) | (bi < 0)
     limit_used = pd.Series(False, index=R.index)
-    if S["limit_as_building"]:
+    if fixed_vals:
+        b = pd.Series(float(S["fixed_value"]), index=R.index)
+        c = pd.Series(0.0, index=R.index)
+        bi = pd.Series(0.0, index=R.index)
+        bad_vals = pd.Series(False, index=R.index)
+        neg_vals = bad_vals
+    elif S["limit_as_building"]:
         m = ((b + c + bi) == 0) & (lim > 0)
         b = b.where(~m, lim)
         limit_used = m
@@ -1281,8 +1585,8 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         vals = {"Building": b, "Contents": c, "BI": bi}
         basis = vals.get(S.get("blanket_basis"), b)
         tot = basis.sum()
-        add = (bam * basis / tot) if tot > 0 else pd.Series(bam / n, index=R.index)
-        vals.get(S.get("blanket_on"), b).__iadd__(add)
+        add_ = (bam * basis / tot) if tot > 0 else pd.Series(bam / n, index=R.index)
+        vals.get(S.get("blanket_on"), b).__iadd__(add_)
         blanket_added = bam
     tiv = b + c + bi
     tiv_total = float(tiv.sum())
@@ -1291,21 +1595,32 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
 
     # ---- 4. address --------------------------------------------------------------------------------------------------
     sd = seed()
-    street = uniq_map(g("Street_Description"), lambda x: clean_text(x, strip_units=S["strip_unit_words"]))
+    light = S.get("address_clean") == "light"       # keep punctuation exactly as in the SOV (only control characters and extra spaces go)
+
+    def ctext(x, strip_units=False):
+        if light:
+            return _WS.sub(" ", "".join(ch for ch in x if ch.isprintable())).strip()
+        return clean_text(x, strip_units)
+    street = uniq_map(g("Street_Description"), lambda x: ctext(x, S["strip_unit_words"]))
     street_raw = g("Street_Description")
     pobox = street_raw.map(lambda x: bool(_PO_BOX.search(x))) if n else pd.Series(dtype=bool)
-    city = uniq_map(g("City_Description"), clean_text)
-    county = uniq_map(g("County_Description"), lambda x: re.sub(r"\s+County$", "", clean_text(x), flags=re.I))
+    city = uniq_map(g("City_Description"), ctext)
+    county = uniq_map(g("County_Description"), lambda x: re.sub(r"\s+County$", "", ctext(x), flags=re.I))
+
+    zip_in = g("Postalcode_Original")
+    zraw = uniq_map(zip_in, lambda x: clean_text(x).upper())
 
     def country_code(x):
         x = clean_text(x)
         if not x:
-            return S["country_default"].upper()
+            return ""
         if len(x) <= 3 and x.upper() in sd["country_iso"]:
             return x.upper()
         c_ = sd["country_name"].get(x.lower())
         return c_ or "?" + x
     cntry = uniq_map(g("Country Description"), country_code)
+    ca_zip = zraw.map(lambda z: bool(_CA_POSTAL.match(z)))
+    cntry = cntry.where(cntry != "", pd.Series(np.where(ca_zip, "CA", S["country_default"].upper()), index=R.index))
     country_unres = cntry.str.startswith("?")
     cntry = cntry.where(~country_unres, cntry.str[1:])
 
@@ -1321,14 +1636,15 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     statec = uniq_map(st_in, state_code)
     state_unres = (statec == "") & (st_in != "") & (cntry == "US")
     statec = statec.where(statec != "", uniq_map(st_in, lambda x: clean_text(x)[:2].upper() if len(clean_text(x)) == 2 else ""))
-
-    zip_in = g("Postalcode_Original")
-    zraw = uniq_map(zip_in, lambda x: clean_text(x).upper())
+    if S["fix_territories"]:
+        cntry = cntry.where(~(statec.isin(["PR", "VI"]) & (cntry == "US")), statec)
 
     def zip_us(x):
         if not x:
             return x
         d = re.sub(r"\s", "", x)
+        if d in ("99999", "00000"):
+            return ""
         if S["zip5"]:
             if re.fullmatch(r"\d{9}", d):
                 return d[:5]
@@ -1368,6 +1684,8 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     stories = st_.fillna(0).astype(int)
     yr = pd.to_numeric(uniq_map(g("Yearbuilt description"), parse_year), errors="coerce")
     yr_in = g("Yearbuilt description")
+    if int(S["year_cap"] or 0) > 0:
+        yr = yr.where(~(yr > int(S["year_cap"])), int(S["year_cap"]))
     yrup = pd.to_numeric(uniq_map(g("YearUpgrade description"), parse_year), errors="coerce")
     area = pd.to_numeric(uniq_map(g("FloorArea_Description"), parse_area), errors="coerce").astype(float)
 
@@ -1390,20 +1708,31 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         src = pd.Series(["Blank"] * n, index=R.index)
         desc = pd.Series([""] * n, index=R.index)
         resolved = pd.Series(False, index=R.index)
-        for s_ in cols:
-            res = uniq_map(s_, lambda x: cb.resolve(x) if x else None)
-            rcode = res.map(lambda r: r[0] if r else None)
-            rsrc = res.map(lambda r: r[1] if r else None)
-            has = s_ != ""
-            take = has & rcode.notna() & (rcode != cb.unknown) & ~resolved
-            code = code.where(~take, rcode)
-            src = src.where(~take, rsrc)
-            desc = desc.where(~take, s_)
-            first = has & ~resolved & ~take & (desc == "")
-            desc = desc.where(~first, s_)
-            src = src.where(~first, "Unknown")
-            resolved = resolved | take
+        if S["use_default_codes"]:
+            code = pd.Series([str(S["default_con" if kind == "con" else "default_occ"])] * n, index=R.index)
+            src = pd.Series(["Default"] * n, index=R.index)
+        else:
+            for s_ in cols:
+                res = uniq_map(s_, lambda x: cb.resolve(x) if x else None)
+                rcode = res.map(lambda r: r[0] if r else None)
+                rsrc = res.map(lambda r: r[1] if r else None)
+                has = s_ != ""
+                take = has & rcode.notna() & (rcode != cb.unknown) & ~resolved
+                code = code.where(~take, rcode)
+                src = src.where(~take, rsrc)
+                desc = desc.where(~take, s_)
+                first = has & ~resolved & ~take & (desc == "")
+                desc = desc.where(~first, s_)
+                src = src.where(~first, "Unknown")
+                resolved = resolved | take
         code_out[kind], desc_out[kind], src_out[kind] = code, desc, src
+    if code_edits:                                   # row-level fixes made on the Check & fix page
+        for fk, kind in (("BLDGCLASS", "con"), ("OCCTYPE", "occ")):
+            m_ = R["_id"].map({rid: d[fk] for rid, d in code_edits.items() if fk in d})
+            has = m_.notna()
+            if has.any():
+                code_out[kind] = code_out[kind].where(~has, m_)
+                src_out[kind] = src_out[kind].where(~has, "Edited")
 
     # ---- 7. secondary modifiers ---------------------------------------------------------------------------------------
     sec_specs = [("RoofGeometry_Description", "ROOFGEOM"), ("RoofPitch_Description", "SLOPE"), ("RoofAge_Description", "ROOFAGE"),
@@ -1493,7 +1822,7 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         u = parts[0]
         for t in parts[1:]:
             u = u.where(t == "", u + "_" + t).where(u != "", t)
-        L["USERID1"] = u
+        L["USERID1"] = u.str[:int(S["userid1_max"])] if int(S["userid1_max"] or 0) > 0 else u
     bs, cs, is_, ds = numstr(b), numstr(c), numstr(bi), numstr(ded)
     if S["sitelim_mode"] == "tiv":
         sl = numstr(tiv)
@@ -1512,24 +1841,29 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         for s_ in ("CV1VCUR", "CV2VCUR", "CV9VCUR", "CV3VCUR", "SITEDCUR", "COMBINEDDCUR"):
             L[p + s_] = pd.Series(cur, index=R.index)
         L[p + "SITELIM"] = sl.where(cov, "")
+    for col, val in (S.get("loc_constants") or {}).items():         # preset constants fill blanks only - SOV data is never overwritten
+        if col in L and str(val) != "":
+            L[col] = L[col].where(L[col] != "", str(val))
     loc = pd.DataFrame({k: L[k] for k in LOC_COLUMNS}, index=R.index)
     loc = loc.fillna("").astype(str)
 
-    # ---- 10. working table (for review, QC and the Excel workbook) --------------------------------------------------
+    # ---- 10. working table (for review, QC, the Fix panel and the Excel workbook) -----------------------------------
     prem_cols = W.get("Premium") or []
     prem = pd.Series(np.zeros(n), dtype=float)
     for c_ in prem_cols:
         v, _ = num_series(c_)
         prem = prem + v.fillna(0)
+    sheet_col = R["SOV sheet"] if "SOV sheet" in R.columns else blank
     work = pd.DataFrame({
-        "_row": R["_row"].values, "ACCNTNUM": acc.values, "LOCNUM": locnum.values, "LOCNAME": locname.values,
+        "_id": R["_id"].values, "_row": R["_row"].values, "Sheet": sheet_col.values,
+        "ACCNTNUM": acc.values, "LOCNUM": locnum.values, "LOCNAME": locname.values,
         "Street (SOV)": street_raw.values, "City (SOV)": g("City_Description").values, "State (SOV)": st_in.values,
         "ZIP (SOV)": zip_in.values, "Country (SOV)": g("Country Description").values,
         "Construction (SOV)": desc_out["con"].values, "Construction source": src_out["con"].values,
         "Occupancy (SOV)": desc_out["occ"].values, "Occupancy source": src_out["occ"].values,
         "Year built (SOV)": yr_in.values, "Stories (SOV)": g("No of stories description").values,
-        "Building": b.values, "Contents": c.values, "BI": bi.values, "TIV": tiv.values, "% of TIV": tiv_pct.values,
-        "Premium": prem.values,
+        "Floor area (SOV)": g("FloorArea_Description").values, "Inception (SOV)": g("Incep_Description").values, "Expiry (SOV)": g("Exp_Description").values,
+        "Building": b.values, "Contents": c.values, "BI": bi.values, "TIV": tiv.values, "% of TIV": tiv_pct.values, "Premium": prem.values,
     })
     work["inc"], work["exp"] = inc.values, exp.values
     work["ST"], work["ZIP"], work["CTRY"] = statec.values, zipc.values, cntry.values
@@ -1539,81 +1873,86 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     work["Limit"] = lim.values
 
     # ---- 11. QC ------------------------------------------------------------------------------------------------------
-    qc_rows, flags = [], pd.Series([""] * n, index=R.index)
-    rown = work["_row"]
+    qc_rows, issues = [], {}
+    flags = pd.Series([""] * n, index=R.index)
+    rown, ids = work["_row"], work["_id"]
     ucon, uocc = S["unknown_con"], S["unknown_occ"]
 
-    def add(cid, name, sev, mask, note="", count=None, flag=True):
+    def add(cid, mask, note="", count=None, flag=True, name=None):
         nonlocal flags
+        sev, nm, _h, how, _f, _a = CHECKS[cid]
         mask = pd.Series(mask, index=R.index).fillna(False).astype(bool) if mask is not None else pd.Series(False, index=R.index)
         cnt = int(mask.sum()) if count is None else count
         status = "PASS" if cnt == 0 else ("FAIL" if sev == "Critical" else ("WARN" if sev == "Warning" else "INFO"))
         rows = rown[mask].head(25).tolist()
-        qc_rows.append({"ID": cid, "Check": name, "Severity": sev, "Status": status, "Rows": cnt, "Example rows": ", ".join(map(str, rows)), "Note": note})
+        qc_rows.append({"ID": cid, "Check": name or nm, "Severity": sev, "Status": status, "Rows": cnt, "Example rows": ", ".join(map(str, rows)),
+                        "Note": note or (how if status != "PASS" else "")})
+        issues[cid] = [int(x) for x in ids[mask].tolist()[:5000]]
         if flag and sev in ("Critical", "Warning") and cnt:
             flags = flags.where(~mask, flags + cid + " ")
         return mask
 
     mapped_addr = any(k in W for k in ("Street_Description", "Lat"))
-    add("Q01", "Street address or coordinates mapped", "Critical", None, "Map a street (or latitude + longitude) column." if not mapped_addr else "",
-        count=0 if mapped_addr else 1)
-    add("Q02", "Policy number on every row", "Critical", acc_missing, "Blank policy numbers cannot be grouped into an ACC row.")
-    add("Q03", "Location number unique within each policy", "Critical", dup_loc, "Switch Location numbers to sequential in Settings if the SOV ids repeat.")
-    add("Q04", "Policy dates present and readable", "Critical", inc.isna() | exp.isna() | inc_bad | exp_bad, "Check the day/month order setting if dates look wrong.")
-    add("Q05", "Expiry is after inception", "Critical", inc.notna() & exp.notna() & (exp <= inc))
+    add("Q01", None, count=0 if mapped_addr else 1)
+    add("Q02", acc_missing)
+    add("Q03", dup_loc)
+    add("Q04", inc.isna() | exp.isna() | inc_bad | exp_bad)
+    add("Q05", inc.notna() & exp.notna() & (exp <= inc))
     term = (exp - inc).dt.days
-    add("Q06", "Policy term is about 12 months", "Warning", term.notna() & (term > 0) & ((term < 350) | (term > 380)), "Short or long terms are allowed but worth a look.")
+    add("Q06", term.notna() & (term > 0) & ((term < 350) | (term > 380)))
     pol_dates = pd.DataFrame({"a": acc, "i": inc, "e": exp})
-    multi = pol_dates.groupby("a")[["i", "e"]].transform(lambda s_: s_.nunique(dropna=True)).max(axis=1) > 1
-    add("Q07", "One inception / expiry per policy", "Warning", multi, "The ACC file takes the first date found for each policy.")
-    add("Q08", "Coverage values numeric and not negative", "Critical", bad_vals | neg_vals)
-    add("Q09", "Location has a value", "Warning", (tiv <= 0), "Zero-value locations add no loss in RMS.")
+    multi = pol_dates.groupby("a")[["i", "e"]].transform("nunique").max(axis=1) > 1
+    add("Q07", multi)
+    add("Q08", bad_vals | neg_vals)
+    add("Q09", (tiv <= 0))
     vals_no_addr = (tiv > 0) & ~((street != "") | lat.notna())
-    add("Q10", "Rows with values but no address (totals rows?)", "Critical", vals_no_addr, "Exclude these rows, or prorate them in Review > Rows.")
-    add("Q11", "Address is geocodable (street + ZIP, or city + state)", "Warning",
-        ~vals_no_addr & lat.isna() & ~((street != "") & ((zipc != "") | ((city != "") & (statec != "")))))
-    add("Q12", "US state recognised", "Critical", state_unres, "Use a 2-letter code or full state name.")
-    add("Q13", "Country recognised", "Warning", country_unres)
-    add("Q14", "US ZIP is 5 digits", "Warning", zip_bad)
-    add("Q15", "PO Box addresses", "Warning", pobox, "PO Boxes cannot be geocoded to a building.")
-    add("Q16", "Latitude / longitude valid", "Critical", geo_range_bad | zero_geo | lat_bad | lon_bad)
-    add("Q17", "Coordinates supplied", "Info", lat.isna(), "Missing coordinates are looked up by RMS at import, or use Results > Coordinates.")
-    yr_bad = yr.notna() & ((yr < 1752) | (yr > NOW_YEAR))
-    add("Q18", "Year built plausible", "Warning", yr_bad | ((yr_in != "") & yr.isna() & ~yr_in.str.upper().isin(["N/A", "NA", "0", "UNKNOWN", "UNK"])),
-        "Text with no 4-digit year is treated as unknown.")
-    add("Q19", "Year built known", "Info", yr.isna(), f"Unknown years are written as {S['unknown_year']}.")
-    add("Q20", "Stories 160 or fewer", "Critical", stories > 160)
-    add("Q21", "Stories 25 or fewer", "Warning", (stories > 25) & (stories <= 160))
-    add("Q22", "Floor area 15 million sq ft or less", "Critical", area.notna() & (area > 15_000_000))
-    add("Q23", "Construction mapped to an RMS code", "Warning", (code_out["con"] == ucon) & (tiv > 0), "Fix these in Review > Construction.")
-    add("Q24", "Occupancy mapped to an ATC code", "Warning", (code_out["occ"] == uocc) & (tiv > 0), "Fix these in Review > Occupancy.")
-    add("Q25", f"Location name {LOCNAME_MAX} characters or fewer", "Info", locname_raw.str.len() > LOCNAME_MAX, "Trimmed automatically.", flag=False)
+    add("Q10", vals_no_addr)
+    add("Q11", ~vals_no_addr & lat.isna() & ~((street != "") & ((zipc != "") | ((city != "") & (statec != "")))))
+    add("Q12", state_unres)
+    add("Q13", country_unres)
+    add("Q14", zip_bad)
+    add("Q15", pobox)
+    add("Q16", geo_range_bad | zero_geo | lat_bad | lon_bad)
+    add("Q17", lat.isna())
+    yr_bad = yr.notna() & ((yr < 1752) | (yr > NOW_YEAR + 1))
+    add("Q18", yr_bad | ((yr_in != "") & yr.isna() & ~yr_in.str.upper().isin(["N/A", "NA", "0", "UNKNOWN", "UNK"])))
+    add("Q19", yr.isna(), note=f"Unknown years are written as {S['unknown_year']}.")
+    add("Q20", stories > 160)
+    add("Q21", (stories > 25) & (stories <= 160))
+    add("Q22", area.notna() & (area > 15_000_000))
+    dflt_con, dflt_occ = (src_out["con"] == "Default"), (src_out["occ"] == "Default")
+    add("Q23", (code_out["con"] == ucon) & (tiv > 0) & ~dflt_con)
+    add("Q24", (code_out["occ"] == uocc) & (tiv > 0) & ~dflt_occ)
+    add("Q25", locname_raw.str.len() > LOCNAME_MAX, flag=False)
     if "TIV_Description" in W:
         diff = (tiv - tiv_stated).abs()
-        add("Q26", "Computed TIV matches TIV stated in the SOV", "Warning", tiv_stated.notna() & (diff > 1) & (diff / tiv_stated.abs().replace(0, np.nan) > 0.005))
-    add("Q27", "Premium not negative", "Warning", prem < 0)
-    add("Q28", "Policy number 20 characters or fewer", "Warning", acc.str.len() > 20)
-    add("Q29", "Only a BI value (no building or contents)", "Warning", (b <= 0) & (c <= 0) & (bi > 0))
+        add("Q26", tiv_stated.notna() & (diff > 1) & (diff / tiv_stated.abs().replace(0, np.nan) > 0.005))
+    add("Q27", prem < 0)
+    add("Q28", acc.str.len() > 20)
+    add("Q29", (b <= 0) & (c <= 0) & (bi > 0))
     is_mh = code_out["con"].isin(MOBILE_HOME_CODES)
-    add("Q30", "Mobile home TIV over $5m", "Warning", is_mh & (tiv > 5_000_000))
-    add("Q31", "Mobile home with an unusual occupancy", "Warning", is_mh & ~code_out["occ"].isin(MH_OK_OCC) & (code_out["occ"] != uocc),
-        "Expected residential, lodging, office or school.")
+    add("Q30", is_mh & (tiv > 5_000_000))
+    add("Q31", is_mh & ~code_out["occ"].isin(MH_OK_OCC) & (code_out["occ"] != uocc))
     sf = code_out["occ"].isin(SINGLE_FAMILY_CODES)
-    add("Q32", "Single-family building over $2m", "Warning", sf & (b > 2_000_000))
-    add("Q33", "Single-family with more than 5 stories", "Warning", sf & (stories > 5))
-    add("Q34", "Caribbean state (PR, VI) with country US", "Warning", statec.isin(["PR", "VI"]) & (cntry == "US"), "Puerto Rico and the US Virgin Islands have their own country codes in RMS.")
-    top = tiv.nlargest(10).index if n else []
-    miss_attr = ((code_out["con"] == ucon) | (code_out["occ"] == uocc) | yr.isna() | (stories == 0) | area.isna() | lat.isna())
+    add("Q32", sf & (b > 2_000_000))
+    add("Q33", sf & (stories > 5))
+    add("Q34", statec.isin(["PR", "VI"]) & (cntry == "US"))
     top_mask = pd.Series(False, index=R.index)
-    if n:
+    if n and not fixed_vals:
+        top = tiv.nlargest(10).index
+        miss_attr = (((code_out["con"] == ucon) & ~dflt_con) | ((code_out["occ"] == uocc) & ~dflt_occ) | yr.isna() | (stories == 0) | area.isna() | lat.isna())
         top_mask.loc[top] = miss_attr.loc[top]
-    add("Q35", "Top 10 locations by TIV have construction, occupancy, year, stories, area and coordinates", "Warning", top_mask,
-        "These drive the loss - worth getting right.")
+    add("Q35", top_mask)
     qc = pd.DataFrame(qc_rows)
     work["Issues"] = flags.str.strip().values
 
     # ---- 12. ACC -----------------------------------------------------------------------------------------------------
-    acc_df, pol = build_acc(work, acc, inc, exp, g("ACCNTNAME"), g("LOB"), prem, covered, S, project, cur)
+    lr = S.get("lob_rule") or {}
+    if lr.get("field") in W and isinstance(W.get(lr.get("field")), pd.Series):
+        lob_s = pd.Series(np.where(W[lr["field"]].isin([str(v) for v in lr.get("values", [])]), lr.get("yes", ""), lr.get("no", "")), index=R.index)
+    else:
+        lob_s = g("LOB")
+    acc_df, pol = build_acc(work, acc, inc, exp, g("ACCNTNAME"), lob_s, prem, covered, S, project, cur)
 
     # ---- 13. reconciliation -----------------------------------------------------------------------------------------
     reasons = []
@@ -1629,6 +1968,10 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         reasons.append(f"Blanket amount {blanket_added:,.0f} added to {S.get('blanket_on')} pro rata on {S.get('blanket_basis')}.")
     if limit_used.any():
         reasons.append(f"{int(limit_used.sum())} row(s) had no values, so the Limit was used as building value.")
+    if fixed_vals:
+        reasons.append(f"A fixed value of {float(S['fixed_value']):,.0f} per location was used instead of the SOV values (preset: {S['preset']}).")
+    if edit_log:
+        reasons.append(f"{len(edit_log)} manual correction(s) made in the app (see the Corrections sheet).")
     tot_mask = raw["_row"].isin(total_rows) & (raw["_row"].isin(removed["totals"]) | raw["_row"].isin(removed["user"]))
     sov_tiv = float((bv0 + cv0 + iv0)[~tot_mask].sum())          # the SOV's own TIV: totals rows left out are not locations
     n_sov = n_raw - int(tot_mask.sum())
@@ -1636,12 +1979,9 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         "SOV rows": n_sov, "Cleansed rows": n, "Row difference": n_sov - n,
         "SOV TIV (mapped value columns)": sov_tiv, "Cleansed TIV": tiv_total, "TIV difference": tiv_total - sov_tiv,
         "Prorated TIV": float(sum(dropped_vals.values())), "Prorated %": (float(sum(dropped_vals.values())) / tiv_total * 100) if tiv_total else 0.0,
-        "Blanket TIV": blanket_added,
-        "Reasons": " ".join(reasons) or "No rows removed.",
-        "Policies": int(acc.nunique()), "Currency": cur,
-        "Building": float(b.sum()), "Contents": float(c.sum()), "BI": float(bi.sum()),
-        "Limits/deductibles from SOV": bool(("Deductible" in W and S["ded_mode"] == "column") or ("Limit" in W)),
-        "Removed rows": removed,
+        "Blanket TIV": blanket_added, "Reasons": " ".join(reasons) or "No rows removed.",
+        "Policies": int(acc.nunique()), "Currency": cur, "Building": float(b.sum()), "Contents": float(c.sum()), "BI": float(bi.sum()),
+        "Limits/deductibles from SOV": bool(("Deductible" in W and S["ded_mode"] == "column") or ("Limit" in W)), "Removed rows": removed,
     }
 
     # ---- 14. tables for the Review page ------------------------------------------------------------------------------
@@ -1661,9 +2001,9 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         tables[kind] = gb
     tables["sec_unmapped"] = pd.DataFrame(sec_unmapped, columns=["modifier", "desc", "locs"]) if sec_unmapped else pd.DataFrame(columns=["modifier", "desc", "locs"])
 
-    return {"work": work, "loc": loc, "acc": acc_df, "pol": pol, "qc": qc, "recon": recon, "tables": tables,
+    return {"work": work, "loc": loc, "acc": acc_df, "pol": pol, "qc": qc, "issues": issues, "recon": recon, "tables": tables, "edit_log": edit_log,
             "books": books, "covered": {k: int(v.sum()) for k, v in covered.items()}, "seconds": round(time.time() - t0, 2),
-            "n_nonmod_rows": int(nonmod.sum()), "total_rows": total_rows, "settings": S}
+            "n_nonmod_rows": int(nonmod.sum()), "total_rows": total_rows, "settings": S, "default_codes": bool(S["use_default_codes"])}
 
 
 def build_acc(work, acc, inc, exp, name_s, lob_s, prem, covered, S, project, cur):
@@ -1672,23 +2012,18 @@ def build_acc(work, acc, inc, exp, name_s, lob_s, prem, covered, S, project, cur
     for p, _, _ in PERILS:
         df["cov_" + p] = covered[p].values
     df = df[has_acc]
+    df["name"] = df["name"].where(df["name"] != "", np.nan)           # first non-blank text per policy (vectorised - policies can number in the tens of thousands)
+    df["lob"] = df["lob"].where(df["lob"] != "", np.nan)
     gb = df.groupby("acc", sort=False)
-
-    def first_valid(s):
-        s = s.dropna()
-        return s.iloc[0] if len(s) else pd.NaT
-
-    def first_text(s):
-        s = s[s != ""]
-        return s.iloc[0] if len(s) else ""
-    aggs = {"inc": ("inc", first_valid), "exp": ("exp", first_valid), "name": ("name", first_text), "lob": ("lob", first_text),
+    aggs = {"inc": ("inc", "first"), "exp": ("exp", "first"), "name": ("name", "first"), "lob": ("lob", "first"),
             "prem": ("prem", "sum" if S["premium_basis"] == "sum" else "first"), "locs": ("inc", "size")}
     for p, _, _ in PERILS:
         aggs["cov_" + p] = ("cov_" + p, "any")
     pol = gb.agg(**aggs).reset_index().rename(columns={"acc": "ACCNTNUM"})
     if len(pol):
-        pol["name"] = pol["name"].where(pol["name"] != "", pol["ACCNTNUM"])
-        pol["lob"] = pol["lob"].where(pol["lob"] != "", project.get("lob", "") or "")
+        pol["name"] = pol["name"].fillna(pol["ACCNTNUM"])
+        pol["lob"] = pol["lob"].fillna(project.get("lob", "") or "")
+    nch = int(S.get("acc_usertxt2_chars") or 0)
     rows = []
     for p, _, ptype in PERILS:
         sub = pol[pol["cov_" + p]]
@@ -1699,6 +2034,8 @@ def build_acc(work, acc, inc, exp, name_s, lob_s, prem, covered, S, project, cur
         t["ACCNTNAME"] = sub["name"]
         t["USERDEF1"] = sub["lob"]
         t["LOBNAME"] = sub["lob"]
+        if nch:
+            t["USERTXT2"] = sub["ACCNTNUM"].str[:nch]
         t["CEDANTID"] = S["cedant_id"]
         t["CEDANTNAME"] = S["cedant_name"]
         t["POLICYNUM"] = sub["ACCNTNUM"] + "_" + str(ptype)
@@ -1717,7 +2054,8 @@ def build_acc(work, acc, inc, exp, name_s, lob_s, prem, covered, S, project, cur
 
 
 def add_ss_ff(loc: pd.DataFrame, acc: pd.DataFrame):
-    """Storm-surge (SS) and fire-following (FF) copies as in the original 'Create_SS_FF' routine."""
+    """Storm-surge (SS) and fire-following (FF) copies as in the original 'Create_SS_FF' routine:
+    SS keeps the flood terms as windstorm; FF keeps the fire terms as earthquake. ACC gets one extra row each (type 2 and type 1)."""
     def copy(tag, take_from, from_to):
         x = loc.copy()
         x["ACCNTNUM"] = x["ACCNTNUM"] + "_" + tag
@@ -1727,22 +2065,25 @@ def add_ss_ff(loc: pd.DataFrame, acc: pd.DataFrame):
                 x[col] = loc[src] if src in loc.columns else ""
             else:
                 x[col] = ""
+        if "DESIGNCODE" in x:
+            x["DESIGNCODE"] = np.where(loc["DESIGNCODE"] != "", "0", "")
         return x
     ss = copy("SS", "FL", "WS")
     ff = copy("FF", "FR", "EQ")
     loc2 = pd.concat([loc, ss, ff], ignore_index=True)
-    first = acc.drop_duplicates("ACCNTNUM").copy()
-    parts = [acc]
+    base = acc.copy()
+    base["USERDEF3"] = "main"
+    first = acc.drop_duplicates("ACCNTNUM")
+    parts = [base]
     for tag, ptype in (("SS", "2"), ("FF", "1")):
         t = first.copy()
-        base = t["ACCNTNUM"]
-        t["ACCNTNUM"] = base + "_" + tag
+        root = t["ACCNTNUM"]
+        t["ACCNTNUM"] = root + "_" + tag
         t["POLICYTYPE"] = ptype
-        t["POLICYNUM"] = base + "_" + ptype
+        t["POLICYNUM"] = root + "_" + ptype
         t["USERDEF3"] = tag
         parts.append(t)
-    acc2 = pd.concat(parts, ignore_index=True)
-    return loc2, acc2
+    return loc2, pd.concat(parts, ignore_index=True)
 
 
 def top_concentration(work: pd.DataFrame, k: int = 10) -> pd.DataFrame:
@@ -1751,7 +2092,7 @@ def top_concentration(work: pd.DataFrame, k: int = 10) -> pd.DataFrame:
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# Files out: RMS CSVs, review workbook, zip package
+# Files out: RMS CSVs, review workbook, zip package, changelog
 # ----------------------------------------------------------------------------------------------------------------------
 def slug(s: str, default: str = "SOV") -> str:
     s = re.sub(r"[^A-Za-z0-9]+", "_", s or "").strip("_")
@@ -1762,8 +2103,33 @@ def file_base(project: dict) -> str:
     return "_".join(x for x in (slug(project.get("name", ""), "SOV"), slug(project.get("period", ""), "")) if x)
 
 
-def csv_bytes(df: pd.DataFrame) -> bytes:
-    return df.to_csv(index=False).encode("utf-8")
+def csv_bytes(df: pd.DataFrame, fmt: str = "csv") -> bytes:
+    return df.to_csv(index=False, sep="\t" if fmt == "txt" else ",", lineterminator="\r\n" if fmt == "txt" else "\n").encode("utf-8")
+
+
+def layout_frames(loc: pd.DataFrame, acc: pd.DataFrame, layout: str):
+    """'full' = the 126-column LOC and 31-column ACC of the Excel template. 'apd' = the compact layout of the existing APD files (STATE holds the state code)."""
+    if layout != "apd":
+        return loc, acc
+    x = loc.copy()
+    x["STATE"] = x["STATECODE"]
+    y = acc.copy()
+    return x[APD_LOC_COLUMNS], y[APD_ACC_COLUMNS]
+
+
+def export_names(project: dict, fmt: str) -> dict:
+    """File names. txt follows your existing convention (locexp_<account>.txt / accexp_<account>.txt)."""
+    base = file_base(project)
+    if fmt == "txt":
+        return {"loc": f"locexp_{base}.txt", "acc": f"accexp_{base}.txt", "xlsx": f"{base}_Cleansed.xlsx", "zip": f"{base}_RMS_package.zip", "mime": "text/plain"}
+    return {"loc": f"{base}_LOC.csv", "acc": f"{base}_ACC.csv", "xlsx": f"{base}_Cleansed.xlsx", "zip": f"{base}_RMS_package.zip", "mime": "text/csv"}
+
+
+def changelog_markdown() -> str:
+    out = ["# Changelog", "", f"Current version: **{APP_VERSION}** ({APP_DATE})", ""]
+    for v, d, items in CHANGELOG:
+        out += [f"## {v} - {d}", ""] + [f"- {i}" for i in items] + [""]
+    return "\n".join(out)
 
 
 def _autosize(ws, df, max_w=45):
@@ -1800,9 +2166,10 @@ def _rows_text(rows, limit=60):
 
 
 def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: pd.DataFrame, acc: pd.DataFrame,
-                  raw: pd.DataFrame | None = None, file_name: str = "") -> bytes:
+                  raw: pd.DataFrame | None = None, file_name: str = "", accepted: dict | None = None) -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
+    accepted = accepted or {}
     wb = Workbook()
     navy = PatternFill("solid", fgColor="12284C")
     pale = PatternFill("solid", fgColor="E8EDF5")
@@ -1812,14 +2179,16 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
     ws["A1"].font = Font(bold=True, size=14, color="FFFFFF", name="Arial")
     ws["A1"].fill = navy
     ws.merge_cells("A1:B1")
+    S = res["settings"]
     info = [("Account / program", project.get("name", "")), ("Period", project.get("period", "")), ("Line of business", project.get("lob", "")),
-            ("Source file", file_name), ("Prepared by", project.get("prepared_by", "")), ("Checked by", project.get("checked_by", "")),
-            ("Created", _now()), ("Build", BUILD), ("", ""), ("Sheets", ""),
-            ("Data Assumptions", "Reconciliation, columns used and assumptions - the same layout as the Excel template."),
+            ("Preset used", S.get("preset", "")), ("Source file", file_name), ("Prepared by", project.get("prepared_by", "")),
+            ("Checked by", project.get("checked_by", "")), ("Created", _now()), ("App version", f"{APP_VERSION} ({APP_DATE})"), ("Build", BUILD), ("", ""),
+            ("Sheets", ""), ("Data Assumptions", "Reconciliation, columns used, rows removed, corrections and accepted warnings."),
             ("Contract (ACC)", "The ACC file as exported."), ("Location (LOC)", "The LOC file as exported."),
             ("Working", "Cleansed rows next to the original SOV text, with any issues flagged."),
-            ("QC", "Every check, its result and the Excel rows affected."), ("Mapping", "SOV column -> field used."),
-            ("Codes", "Construction and occupancy descriptions and the codes applied."), ("SOV", "The original SOV (if included).")]
+            ("QC", "Every check, its result and the Excel rows affected."), ("Corrections", "Every manual correction made in the app."),
+            ("Mapping", "SOV column -> field used."), ("Codes", "Construction and occupancy descriptions and the codes applied."),
+            ("SOV", "The original SOV (if included).")]
     for i, (k, v) in enumerate(info, 3):
         ws.cell(row=i, column=1, value=k).font = Font(bold=True, name="Arial", size=10)
         ws.cell(row=i, column=2, value=v).font = Font(name="Arial", size=10)
@@ -1827,7 +2196,6 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
     ws.column_dimensions["B"].width = 80
 
     r = res["recon"]
-    S = res["settings"]
     rm = r["Removed rows"]
     by_key = {}
     for col, key in mapping.items():
@@ -1840,8 +2208,9 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
     tiv_diff_pct = (r["TIV difference"] / r["SOV TIV (mapped value columns)"] * 100) if r["SOV TIV (mapped value columns)"] else 0.0
     q = res["qc"]
     dup_loc_rows = q.loc[q["ID"] == "Q03", "Rows"].sum()
+    acc_txt = "; ".join(f"{k} - {CHECKS[k][1]}: {v or 'accepted'}" for k, v in accepted.items()) or "None"
     da = [("Data Assumptions", None, "title"),
-          ("Account name", project.get("name", ""), ""), ("What is in the SOV?", file_name, ""),
+          ("Account name", project.get("name", ""), ""), ("What is in the SOV?", file_name, ""), ("Preset", S.get("preset", ""), ""),
           ("Currency", r["Currency"], ""), ("", None, ""),
           ("Reconciliation", None, "head"),
           ("SOV account TIV", r["SOV TIV (mapped value columns)"], "num"), ("Cleansed TIV", r["Cleansed TIV"], "num"),
@@ -1853,7 +2222,8 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
           ("Blanket TIV added", r["Blanket TIV"], "num"), ("", None, ""),
           ("Columns used", None, "head"),
           ("Building", used("Building Value"), ""), ("Contents", used("Content Value"), ""), ("BI", used("BI Value"), ""),
-          ("Construction", used("Construction Description"), ""), ("Occupancy", used("Occupancy Description"), ""),
+          ("Construction", "default code " + str(S["default_con"]) if S["use_default_codes"] else used("Construction Description"), ""),
+          ("Occupancy", "default code " + str(S["default_occ"]) if S["use_default_codes"] else used("Occupancy Description"), ""),
           ("Number of stories", used("No of stories description"), ""), ("Year built", used("Yearbuilt description"), ""),
           ("Floor area", used("FloorArea_Description"), ""),
           ("Secondary attributes", used("RoofGeometry_Description", "RoofPitch_Description", "RoofAge_Description", "RoofFrame_Description",
@@ -1865,15 +2235,19 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
           ("Totals rows left out automatically (Excel rows)", _rows_text(rm["totals"]), ""),
           ("Duplicate rows removed (Excel rows)", _rows_text(rm["dups"]), ""),
           ("Non-modellable rows removed and prorated (Excel rows)", _rows_text(rm["nonmod"]), ""),
+          ("Manual corrections made in the app", len(res["edit_log"]), "int"),
+          ("Warnings accepted", acc_txt, ""),
           ("Limits or deductibles used from the SOV", "Yes" if r["Limits/deductibles from SOV"] else "No", ""),
+          ("Fixed value per location", f"{float(S['fixed_value']):,.0f}" if S["value_mode"] == "fixed" else "No - values from the SOV", ""),
           ("Perils", ", ".join(p for p, _, _ in PERILS if S[f"peril_{p}"]), ""),
           ("Blank exclusion flag means", "covered" if S["blank_means_covered"] else "excluded", ""),
           ("BI period of indemnity (months)", S["bi_months"], ""),
           ("Dates in the SOV", "Day first" if S["dayfirst"] else "Month first", ""),
-          ("Year built written as", "4-digit year" if S["year_format"] == "year" else "01/01/yyyy", ""),
+          ("Year built written as", ("4-digit year" if S["year_format"] == "year" else "01/01/yyyy") + (f", capped at {S['year_cap']}" if S["year_cap"] else ""), ""),
           ("Country when blank", S["country_default"], ""),
+          ("Storm surge / fire following copies", "Yes" if S["ss_ff"] else "No", ""),
           ("Prepared by", project.get("prepared_by", ""), ""), ("Checked by", project.get("checked_by", ""), ""),
-          ("Notes", project.get("notes", ""), "")]
+          ("App version", f"{APP_VERSION} ({APP_DATE})", ""), ("Notes", project.get("notes", ""), "")]
     da_ws = wb.create_sheet("Data Assumptions")
     for i, (k, v, kind) in enumerate(da, 1):
         a = da_ws.cell(row=i, column=1, value=k)
@@ -1899,11 +2273,14 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
     _write_df(wb, "Contract (ACC)", acc)
     if cells <= 4_000_000:
         _write_df(wb, "Location (LOC)", loc)
-    work = res["work"].copy()
+    work = res["work"].copy().drop(columns=["_id"])
     for c in ("inc", "exp"):
         work[c] = work[c].dt.strftime("%Y-%m-%d").fillna("")
     _write_df(wb, "Working", work, max_rows=40000)
-    _write_df(wb, "QC", res["qc"])
+    qc = res["qc"].copy()
+    qc["Accepted"] = qc["ID"].map(lambda i: ("Yes - " + accepted[i]) if i in accepted else "")
+    _write_df(wb, "QC", qc)
+    _write_df(wb, "Corrections", pd.DataFrame(res["edit_log"], columns=["Excel row", "Field", "SOV value", "New value"]))
     _write_df(wb, "Mapping", pd.DataFrame([{"SOV column": c, "Field": FIELD_BY_KEY[k][1] if k in FIELD_BY_KEY else "", "Group": FIELD_BY_KEY[k][2] if k in FIELD_BY_KEY else ""}
                                            for c, k in mapping.items() if k]))
     codes = []
@@ -1913,7 +2290,7 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
             codes.append({"Type": label, "Description": rr["desc"], "Code": rr["code"], "Meaning": rr["label"], "Source": rr["src"], "Locations": rr["locs"], "TIV": rr["tiv"]})
     _write_df(wb, "Codes", pd.DataFrame(codes, columns=["Type", "Description", "Code", "Meaning", "Source", "Locations", "TIV"]))
     if raw is not None:
-        _write_df(wb, "SOV", raw.drop(columns=[c for c in ("_row",) if c in raw.columns]), max_rows=40000, header_fill="5A6B85")
+        _write_df(wb, "SOV", raw.drop(columns=[c for c in ("_row", "_id") if c in raw.columns]), max_rows=40000, header_fill="5A6B85")
     bio = io.BytesIO()
     wb.save(bio)
     return bio.getvalue()
@@ -2043,19 +2420,21 @@ def make_demo(n: int = 60, seed_: int = 7) -> pd.DataFrame:
             "Latitude": "" if i % 3 else 25.77 + i / 100, "Longitude": "" if i % 3 else -80.19 - i / 100,
         })
     df = pd.DataFrame(rows)
-    # a totals row at the bottom - the classic SOV trap
-    tot = {c: "" for c in df.columns}
+    tot = {c: "" for c in df.columns}                      # a totals row at the bottom - the classic SOV trap
     tot["Bldg Name"] = "TOTAL"
     tot["Building Limit"] = float(sum(float(str(x).replace("$", "").replace(",", "")) for x in df["Building Limit"]))
     df = pd.concat([df, pd.DataFrame([tot])], ignore_index=True)
+    df = df.astype(object).apply(lambda c: c.map(cell_str))
     df.insert(0, "_row", np.arange(2, 2 + len(df)))
-    return df.astype(object).apply(lambda c: c.map(cell_str) if c.name != "_row" else c)
+    df.insert(0, "_id", np.arange(len(df)))
+    return df
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# UI   Upload -> Review -> Results -> Export   (+ Library)
+# UI   Upload -> Review -> Check & fix -> Export   (+ Instructions, Library)
 # ----------------------------------------------------------------------------------------------------------------------
-PAGES = ["Upload", "Review", "Results", "Export"]
+PAGES = ["Upload", "Review", "Check", "Export"]
+PAGE_LABELS = {"Upload": "Upload", "Review": "Review", "Check": "Check & fix", "Export": "Export"}
 NAVY, BLUE, LINE, PALE = "#12284C", "#1F5FA8", "#D9DEE7", "#F5F7FA"
 
 CSS = f"""
@@ -2091,6 +2470,10 @@ button[role="tab"][aria-selected="true"] p {{ color: {NAVY} !important; font-wei
 .note {{ color: #5A6B85; font-size: .84rem; }}
 .chk {{ font-size: .88rem; padding: 2px 0; }}
 .chk b.ok {{ color: #1E8E5A; }} .chk b.no {{ color: #C0392B; }} .chk b.opt {{ color: #8793A6; }}
+.pill {{ display: inline-block; padding: 1px 9px; border-radius: 10px; font-size: .72rem; font-weight: 650; letter-spacing: .3px; margin-left: 8px; vertical-align: middle; }}
+.pill.Critical {{ background: #FBECEA; color: #7A1F16; }} .pill.Warning {{ background: #FFF4DD; color: #6B4A00; }} .pill.Info {{ background: {PALE}; color: #5A6B85; }}
+.fixcard {{ border: 1px solid {LINE}; border-radius: 6px; padding: 14px 18px; background: #fff; margin-bottom: 8px; }}
+.fixcard h4 {{ margin: 0 0 6px 0; color: {NAVY}; font-size: 1.05rem; }}
 [data-testid="stExpander"] summary p {{ font-weight: 600; color: {NAVY}; }}
 </style>
 """
@@ -2149,9 +2532,10 @@ def init_state():
         ss["lib"] = get_library()
         ss["S"] = {**DEFAULTS, **ss["lib"].d.get("prefs", {})}
     for k, v in (("page", "Upload"), ("raw", None), ("raw_info", []), ("file_name", ""), ("file_id", None), ("mapping", {}), ("map_src", {}),
-                 ("map_base", None), ("map_ver", 0), ("project", {**PROJECT_DEFAULTS, "prepared_by": _who()}),
-                 ("ov", {"con": {}, "occ": {}, "sec": {}}), ("edit_rev", 0), ("res", None), ("res_sig", None), ("exp", {}), ("msg", None),
-                 ("file_bytes", None), ("sheets", []), ("sheet_sel", []), ("sheet_dims", {}), ("header_override", 0)):
+                 ("map_ver", 0), ("project", {**PROJECT_DEFAULTS, "prepared_by": _who()}), ("ov", {"con": {}, "occ": {}, "sec": {}}),
+                 ("edit_rev", 0), ("res", None), ("res_sig", None), ("exp", {}), ("msg", None), ("file_bytes", None), ("sheets", []),
+                 ("sheet_sel", []), ("sheet_dims", {}), ("header_override", 0), ("edits", {}), ("ack", {}), ("logged", set()),
+                 ("fix_cid", None), ("preset_ver", 0), ("preset_locked", False), ("map_samples", {})):
         ss.setdefault(k, v)
 
 
@@ -2172,35 +2556,46 @@ def show_flash():
 
 def get_result():
     ss = st.session_state
-    S = {k: v for k, v in ss.S.items() if k != "ss_ff"}
-    sig = json.dumps([ss.file_id, sorted(ss.mapping.items()), S, ss.project, ss.ov, ss.lib.rev, ss.raw_info], sort_keys=True, default=str)
+    S = {k: v for k, v in ss.S.items() if k not in ("ss_ff", "export_format", "export_layout")}
+    sig = json.dumps([ss.file_id, sorted(ss.mapping.items()), S, ss.project, ss.ov, ss.lib.rev, ss.raw_info, ss.edits], sort_keys=True, default=str)
     h = hashlib.md5(sig.encode()).hexdigest()
     if ss.res_sig != h or ss.res is None:
         with st.spinner("Cleansing the SOV..."):
-            ss.res = build(ss.raw, ss.mapping, ss.S, ss.project, ss.lib, ss.ov)
+            ss.res = build(ss.raw, ss.mapping, ss.S, ss.project, ss.lib, ss.ov, ss.edits)
         ss.res_sig = h
         ss.exp = {}
     return ss.res
 
 
+def status_counts(res):
+    """FAIL / WARN counts after warnings the user has accepted."""
+    ss = st.session_state
+    qc = res["qc"]
+    fails = int((qc["Status"] == "FAIL").sum())
+    open_w = int(((qc["Status"] == "WARN") & ~qc["ID"].isin(ss.ack)).sum())
+    acc_w = int(((qc["Status"] == "WARN") & qc["ID"].isin(ss.ack)).sum())
+    return fails, open_w, acc_w
+
+
 # ---- chrome -----------------------------------------------------------------------------------------------------------
 def header():
     ss = st.session_state
-    right = f"{ss.file_name or 'SOV'}<br>{len(ss.raw):,} rows loaded" if ss.raw is not None else ""
-    st.markdown(f'<div class="topbar"><div><div class="t">{APP_TITLE}</div><div class="s">Raw SOV in, RMS-ready LOC and ACC out</div></div>'
+    right = f"{ss.file_name or 'SOV'}<br>{len(ss.raw):,} rows loaded" if ss.raw is not None else f"Version {APP_VERSION}"
+    st.markdown(f'<div class="topbar"><div><div class="t">{APP_TITLE}</div><div class="s">Raw SOV in, RMS-ready LOC and ACC out &nbsp;·&nbsp; v{APP_VERSION}</div></div>'
                 f'<div class="r">{right}</div></div>', unsafe_allow_html=True)
 
 
 def nav():
     ss = st.session_state
-    cols = st.columns([3, 3, 3, 3, 2])
+    cols = st.columns([3, 3, 3, 3, 2, 2])
     have = ss.raw is not None
     for i, p in enumerate(PAGES):
         with cols[i]:
-            st.button(f"{i + 1}  {p}", key=f"nav_{p}", type="primary" if ss.page == p else "secondary", disabled=(i > 0 and not have),
+            st.button(f"{i + 1}  {PAGE_LABELS[p]}", key=f"nav_{p}", type="primary" if ss.page == p else "secondary", disabled=(i > 0 and not have),
                       on_click=goto, args=(p,), **STRETCH)
-    with cols[4]:
-        st.button("Library", key="nav_Library", type="primary" if ss.page == "Library" else "secondary", on_click=goto, args=("Library",), **STRETCH)
+    for j, p in enumerate(("Instructions", "Library")):
+        with cols[4 + j]:
+            st.button(p, key=f"nav_{p}", type="primary" if ss.page == p else "secondary", on_click=goto, args=(p,), **STRETCH)
     st.write("")
 
 
@@ -2230,9 +2625,10 @@ def load_file(data: bytes, name: str, fid: str):
     ss.sheet_dims, ss.sheets = dims, sheets
     guess = sheets[0]
     if dims:
-        pri = [s for s in sheets if "sov" in s.lower()]
+        pri = [s for s in sheets if "sov" in s.lower() or "source" in s.lower()]
         guess = pri[0] if pri else max(sheets, key=lambda s: dims.get(s, (0, 0))[0] * dims.get(s, (0, 0))[1])
     ss.sheet_sel, ss.header_override = [guess], 0
+    ss.edits, ss.ack, ss.logged = {}, {}, set()
     read_selected()
 
 
@@ -2254,10 +2650,15 @@ def set_raw(raw, info):
     if not ss.project.get("name") and ss.file_name:
         ss.project["name"] = slug(Path(ss.file_name).stem, "")
     init_mapping()
+    det = detect_preset(_source_cols())                 # an Auto SOV picks the Auto preset by itself
+    if not ss.preset_locked and det != ss.S.get("preset") and det in ss.lib.presets():
+        apply_preset(ss.S, det, ss.lib.presets())
+        ss.preset_ver += 1
+        flash(f"This looks like a {det} SOV, so the '{det}' preset was applied. You can change it below.")
 
 
 def _source_cols():
-    return [c for c in st.session_state.raw.columns if c not in ("_row", "SOV sheet")]
+    return [c for c in st.session_state.raw.columns if c not in ("_row", "_id", "SOV sheet")]
 
 
 def init_mapping():
@@ -2280,6 +2681,21 @@ def mapping_counts():
 
 
 # ---- Upload -----------------------------------------------------------------------------------------------------------
+def preset_selector(key_prefix="up"):
+    ss = st.session_state
+    presets = ss.lib.presets()
+    names = list(presets)
+    cur = ss.S.get("preset", PRESET_GENERAL)
+    sel = st.selectbox("Line of business preset", names, index=names.index(cur) if cur in names else 0, key=f"{key_prefix}_preset_{ss.preset_ver}",
+                       help="A preset sets the defaults for a type of SOV (for example Commercial Auto). Everything stays editable in Advanced settings.")
+    if sel != cur:
+        apply_preset(ss.S, sel, presets)
+        ss.preset_locked = True
+        ss.preset_ver += 1
+        st.rerun()
+    st.markdown(f'<p class="note">{PRESET_HELP.get(sel, "Your saved preset.")}</p>', unsafe_allow_html=True)
+
+
 def page_upload():
     ss = st.session_state
     left, right = st.columns([3, 2], gap="large")
@@ -2293,7 +2709,7 @@ def page_upload():
                 load_file(data, up.name, fid)
                 st.rerun()
         show_flash()
-        if ss.file_bytes is not None and ss.sheets and ss.file_id != "demo" and len(ss.sheets) > 0:
+        if ss.file_bytes is not None and ss.sheets and ss.file_id != "demo":
             dims = ss.sheet_dims
             fmt = (lambda s: f"{s}  ({dims[s][0]:,} rows)" if s in dims else s)
             c1, c2 = st.columns([3, 1])
@@ -2304,14 +2720,17 @@ def page_upload():
                 read_selected()
                 st.rerun()
         if ss.raw is None:
-            st.markdown('<p class="note">Drop in the SOV exactly as received. Header rows, blank rows, totals rows and text-formatted numbers are handled for you.</p>',
-                        unsafe_allow_html=True)
-            if st.button("Try it with sample data"):
+            st.markdown('<p class="note">Drop in the SOV exactly as received. Header rows, blank rows, totals rows and text-formatted numbers are handled for you. '
+                        'Not sure where to start? Open Instructions.</p>', unsafe_allow_html=True)
+            b1, b2 = st.columns([1, 1])
+            if b1.button("Try it with sample data"):
                 ss.file_id, ss.file_name, ss.file_bytes = "demo", "demo_sov.xlsx", None
                 demo = make_demo()
-                set_raw(demo, [{"sheet": "demo", "header_row": 1, "rows": len(demo), "cols": demo.shape[1] - 1}])
+                ss.edits, ss.ack, ss.logged = {}, {}, set()
+                set_raw(demo, [{"sheet": "demo", "header_row": 1, "rows": len(demo), "cols": demo.shape[1] - 2}])
                 ss.project.update({"name": "Demo Account", "period": f"Q2 {NOW_YEAR}", "lob": "Property"})
                 st.rerun()
+            b2.button("Read the instructions", on_click=goto, args=("Instructions",), key="up_instr")
         else:
             n, known, confirm, unmapped = mapping_counts()
             kpis([("Rows", f"{len(ss.raw):,}", "blank rows dropped", "good"),
@@ -2320,7 +2739,7 @@ def page_upload():
                   ("To confirm", f"{confirm}", "guessed from the header", "warn" if confirm else "good"),
                   ("Not mapped", f"{unmapped}", "check these in Review", "warn" if unmapped else "good")])
             with st.expander("Preview the raw data"):
-                show_df(ss.raw.drop(columns=["_row"]).head(8))
+                show_df(ss.raw.drop(columns=["_row", "_id"]).head(8))
         with st.expander("Renewal? Teach the app from last year's cleansed file"):
             st.markdown('<p class="note">Upload last year\'s review workbook from this app, or the old Excel cleansing template. The app learns its column mappings '
                         'and construction / occupancy / roof codes, so this year\'s SOV maps itself.</p>', unsafe_allow_html=True)
@@ -2328,7 +2747,7 @@ def page_upload():
             if ren is not None and st.button("Learn from this file", key="learn_btn"):
                 try:
                     out = ss.lib.learn_from_cleansed(ren.getvalue())
-                    flash("Learned " + ", ".join(f"{v} {k}" for k, v in out.items() if v) if any(out.values()) else "Nothing recognisable was found in that file.",
+                    flash(("Learned " + ", ".join(f"{v} {k}" for k, v in out.items() if v)) if any(out.values()) else "Nothing recognisable was found in that file.",
                           "ok" if any(out.values()) else "warn")
                     if ss.raw is not None:
                         init_mapping()
@@ -2338,10 +2757,11 @@ def page_upload():
     with right:
         st.markdown("##### Account")
         P = ss.project
-        P["name"] = st.text_input("Account / program name", P["name"], help="Used in the file names and the review workbook.")
+        P["name"] = st.text_input("Account / program name", P["name"], help="Used in the file names, the review workbook and the export history.")
         c1, c2 = st.columns(2)
         P["period"] = c1.text_input("Period", P["period"], placeholder=f"Q2 {NOW_YEAR}")
         P["lob"] = c2.text_input("Line of business", P["lob"], placeholder="Property")
+        preset_selector("up")
         c3, c4 = st.columns(2)
         P["prepared_by"] = c3.text_input("Prepared by", P["prepared_by"])
         P["checked_by"] = c4.text_input("Checked by", P["checked_by"])
@@ -2361,7 +2781,8 @@ def section(title, status, needs_attention):
 REQUIRED = [("Policy number", lambda u, P: "ACCNTNUM" in u),
             ("Street address or coordinates", lambda u, P: "Street_Description" in u or "Lat" in u),
             ("State and ZIP, or city", lambda u, P: ("State_Description" in u and ("Postalcode_Original" in u or "City_Description" in u)) or "Lat" in u),
-            ("A value (building, contents, BI or limit)", lambda u, P: any(k in u for k in ("Building Value", "Content Value", "BI Value", "Limit"))),
+            ("A value (building, contents, BI or limit)", lambda u, P: any(k in u for k in ("Building Value", "Content Value", "BI Value", "Limit"))
+             or st.session_state.S.get("value_mode") == "fixed"),
             ("Policy dates", lambda u, P: ("Incep_Description" in u and "Exp_Description" in u) or bool(P.get("inception") and P.get("expiry")))]
 OPTIONAL = [("Construction", "Construction Description"), ("Occupancy", "Occupancy Description"), ("Year built", "Yearbuilt description"),
             ("Stories", "No of stories description"), ("Floor area", "FloorArea_Description")]
@@ -2393,7 +2814,8 @@ def columns_section():
         chips += "".join(f'<span class="chk"><b class="{"ok" if k in u else "opt"}">{"✓" if k in u else "–"}</b> {lab} &nbsp;&nbsp;</span>' for lab, k in OPTIONAL)
         st.markdown(chips, unsafe_allow_html=True)
         if attn:
-            st.markdown(f'<p class="note"><b>{confirm}</b> guessed from the header, <b>{unmapped}</b> not mapped. Check the table, then confirm - the app remembers it for next time.</p>', unsafe_allow_html=True)
+            st.markdown(f'<p class="note"><b>{confirm}</b> guessed from the header, <b>{unmapped}</b> not mapped. Check the table, then confirm - the app remembers it for next time.</p>',
+                        unsafe_allow_html=True)
         b1, b2, b3 = st.columns([2, 1.3, 4])
         if b1.button("Confirm and remember these mappings", key="save_map", type="primary", disabled=not any(ss.mapping.values())):
             n_saved = ss.lib.learn_columns(ss.mapping, ignore=[c for c in cols if not ss.mapping.get(c)])
@@ -2436,13 +2858,40 @@ def _opt(code, cb):
     return f"{code} - {lab}" if lab else str(code)
 
 
+def default_codes_section(kind, title, res):
+    """Presets such as Commercial Auto use one construction / occupancy for every location - nothing to review, only to confirm."""
+    ss = st.session_state
+    S = ss.S
+    cb = res["books"][kind]
+    key = "default_con" if kind == "con" else "default_occ"
+    code = str(S[key])
+    with section(title, f"default {code} - {cb.label(code) or 'custom'} used for every location", False):
+        st.markdown(f'<p class="note">The preset <b>{S["preset"]}</b> uses one {title.lower()} code for every location, so there is nothing to review here. '
+                    f'This is what your APD files do too.</p>', unsafe_allow_html=True)
+        opts = cb.options()
+        cur = _opt(code, cb)
+        if cur not in opts:
+            opts = [cur] + opts
+        c1, c2 = st.columns([3, 2])
+        new = c1.selectbox(f"Default {title.lower()} code", opts, index=opts.index(cur), key=f"dflt_{kind}_{ss.preset_ver}")
+        if new != cur:
+            S[key] = new.split(" - ")[0]
+            st.rerun()
+        if c2.button(f"Use the SOV's {title.lower()} descriptions instead", key=f"nodflt_{kind}"):
+            S["use_default_codes"] = False
+            st.rerun()
+
+
 def code_section(kind, title, res):
     ss = st.session_state
+    if res.get("default_codes"):
+        default_codes_section(kind, title, res)
+        return
     cb = res["books"][kind]
     t = res["tables"][kind]
     if t.empty:
         with section(title, "no column mapped", False):
-            st.info(f"No {title.lower()} column is mapped, so every location gets the unknown code ({cb.unknown}). Map one in Columns above.")
+            st.info(f"No {title.lower()} column is mapped, so every location gets the unknown code ({cb.unknown}). Map one in Columns above, or use a preset with default codes.")
         return
     tiv_all = float(t["tiv"].sum()) or 1.0
     explicit_unknown = t["nd"].isin(["unknown", "unk", "not known", "tbd", "na", "n a"])
@@ -2525,7 +2974,7 @@ def rows_section(res):
             c1, c2 = st.columns(2, gap="large")
             with c1:
                 ex = st.text_input("Exclude Excel rows", S.get("exclude_rows", ""), placeholder="e.g. 245, 300-304",
-                                   help="Row numbers as shown in Excel. Use for totals, subtotals and notes.")
+                                   help="Row numbers as shown in Excel. Use for totals, subtotals and notes. Applies to every sheet if several are stacked.")
                 dd = st.checkbox("Remove exact duplicate rows", S["drop_duplicates"])
                 pr = st.checkbox(f"Remove rows with no address and prorate their value across the rest  ({n_nm} found)", S["prorate"],
                                  help="Their building, contents and BI are spread pro rata over the remaining locations.")
@@ -2540,38 +2989,41 @@ def rows_section(res):
                 S.update({"exclude_rows": ex, "drop_duplicates": dd, "prorate": pr, "blanket_amt": float(ba), "blanket_on": bo, "blanket_basis": bb})
                 st.rerun()
         st.markdown(f'<p class="note">{r["Reasons"]}</p>', unsafe_allow_html=True)
-        w = res["work"]
-        bad = w[w["Issues"].str.contains("Q10")][["_row", "ACCNTNUM", "LOCNUM", "LOCNAME", "TIV"]].head(15)
-        if len(bad):
-            st.markdown("**Rows with values but no address**")
-            show_df(bad.rename(columns={"_row": "Excel row"}))
 
 
-def settings_section():
+def settings_section(res):
     ss = st.session_state
     S = ss.S
+    lib = ss.lib
     with st.expander("Advanced settings"):
+        preset_selector("adv")
         with st.form("settings_form"):
             c1, c2, c3 = st.columns(3, gap="large")
             with c1:
-                st.markdown("**Dates and years**")
+                st.markdown("**Dates, years and text**")
                 order = st.radio("Dates in the SOV are", ["Month first (US)", "Day first (UK)"], index=1 if S["dayfirst"] else 0)
                 fmts = ["%m/%d/%Y", "%d/%m/%Y", "%Y-%m-%d"]
                 dfmt = st.selectbox("Dates in the RMS files", fmts, index=fmts.index(S["date_out"]),
                                     format_func=lambda x: {"%m/%d/%Y": "mm/dd/yyyy", "%d/%m/%Y": "dd/mm/yyyy", "%Y-%m-%d": "yyyy-mm-dd"}[x])
                 yfmt = st.radio("Year built is written as", ["4-digit year (RMS import)", "01/01/yyyy (legacy)"], index=0 if S["year_format"] == "year" else 1)
                 unk_y = st.text_input("Unknown year written as", S["unknown_year"])
+                ycap = st.number_input("Cap year built at (0 = no cap)", 0, 2100, int(S["year_cap"] or 0))
+                aclean = st.selectbox("Address text", ["full", "light"], index=["full", "light"].index(S["address_clean"]),
+                                      format_func=lambda x: {"full": "Clean it (remove punctuation)", "light": "Keep it as it is"}[x])
                 strip_u = st.checkbox("Remove Suite / Unit / Floor / Building words from street", S["strip_unit_words"])
                 zip5 = st.checkbox("US ZIP codes to 5 digits", S["zip5"])
             with c2:
-                st.markdown("**Defaults**")
+                st.markdown("**Defaults and values**")
                 cur = st.text_input("Currency", S["currency"])
                 ctry = st.text_input("Country when blank (ISO2)", S["country_default"])
+                vm = st.selectbox("Location values", ["sov", "fixed"], index=["sov", "fixed"].index(S["value_mode"]),
+                                  format_func=lambda x: {"sov": "From the SOV", "fixed": "A fixed value per location"}[x])
+                fv = st.number_input("Fixed value per location", 0.0, 1e12, float(S["fixed_value"]), step=1000.0)
+                udc = st.checkbox("Use one default construction and occupancy for every location", S["use_default_codes"])
+                dcon = st.text_input("Default construction code", S["default_con"])
+                docc = st.text_input("Default occupancy code", S["default_occ"])
                 ucon = st.text_input("Unknown construction code", S["unknown_con"])
                 uocc = st.text_input("Unknown occupancy code", S["unknown_occ"])
-                ced = st.text_input("Cedant name (ACC)", S["cedant_name"])
-                cedid = st.text_input("Cedant id (ACC)", S["cedant_id"])
-                blim = st.text_input("Blanket limit placeholder (ACC)", S["blanket_limit"], help="Kept from the original template.")
             with c3:
                 st.markdown("**Perils and terms**")
                 chosen = st.multiselect("Perils to model", [p for p, _, _ in PERILS], default=[p for p, _, _ in PERILS if S[f"peril_{p}"]],
@@ -2584,36 +3036,60 @@ def settings_section():
                 sl = st.selectbox("Site limit", ["none", "tiv", "column"], index=["none", "tiv", "column"].index(S["sitelim_mode"]),
                                   format_func=lambda x: {"none": "Not set", "tiv": "Location TIV", "column": "Mapped limit column"}[x])
                 lab = st.checkbox("Use Limit as building value when a row has no values", S["limit_as_building"])
+                ssff = st.checkbox("Add storm-surge (SS) and fire-following (FF) copies on export", S["ss_ff"])
             c4, c5, c6 = st.columns(3, gap="large")
             pb = c4.selectbox("Premium per policy", ["sum", "first"], index=["sum", "first"].index(S["premium_basis"]),
                               format_func=lambda x: {"sum": "Add up the location premiums", "first": "Take the first row"}[x])
-            lm = c5.selectbox("Location numbers", ["auto", "sequential"], index=["auto", "sequential"].index(S["locnum_mode"]),
-                              format_func=lambda x: {"auto": "Use the SOV's, number the blanks", "sequential": "Renumber 1, 2, 3 within each policy"}[x])
-            u1 = c6.checkbox("Build USERID1 from Firm / Office / Program when not mapped", S["userid1_from_extras"])
+            lm = c5.selectbox("Location numbers", ["auto", "sequential", "global"], index=["auto", "sequential", "global"].index(S["locnum_mode"]),
+                              format_func=lambda x: {"auto": "Use the SOV's, number the blanks", "sequential": "Renumber 1, 2, 3 within each policy",
+                                                     "global": "Number every location 1, 2, 3 across the file"}[x])
+            lpx = c6.checkbox("Location name = location number + _ + name", S["locname_prefix"])
+            c7, c8, c9 = st.columns(3, gap="large")
+            u1 = c7.checkbox("Build USERID1 from Firm / Office / Program when not mapped", S["userid1_from_extras"])
+            u1m = c8.number_input("USERID1 maximum length (0 = no limit)", 0, 100, int(S["userid1_max"]))
+            ut2 = c9.number_input("ACC USERTXT2 = first N characters of the policy (0 = off)", 0, 20, int(S["acc_usertxt2_chars"]))
+            c10, c11, c12 = st.columns(3, gap="large")
+            ced = c10.text_input("Cedant name (ACC)", S["cedant_name"])
+            cedid = c11.text_input("Cedant id (ACC)", S["cedant_id"])
+            blim = c12.text_input("Blanket limit placeholder (ACC)", S["blanket_limit"], help="Kept from the original template.")
+            st.markdown("**Fixed LOC columns** - written wherever the SOV leaves the column blank")
+            cdf = pd.DataFrame([{"LOC column": k, "Value": v} for k, v in (S.get("loc_constants") or {}).items()], columns=["LOC column", "Value"])
+            cedit = st.data_editor(cdf, num_rows="dynamic", hide_index=True, key=f"const_ed_{ss.preset_ver}", **STRETCH,
+                                   column_config={"LOC column": st.column_config.SelectboxColumn("LOC column", options=LOC_COLUMNS, required=True)})
             if st.form_submit_button("Apply settings", type="primary"):
                 S.update({"dayfirst": order.startswith("Day"), "date_out": dfmt, "year_format": "year" if yfmt.startswith("4") else "legacy",
-                          "unknown_year": unk_y.strip(), "strip_unit_words": strip_u, "zip5": zip5, "currency": cur.strip().upper() or "USD",
-                          "country_default": ctry.strip().upper() or "US", "unknown_con": ucon.strip() or "0", "unknown_occ": uocc.strip() or "0",
-                          "cedant_name": ced, "cedant_id": cedid, "blanket_limit": blim, "blank_means_covered": bc, "bi_months": int(bim), "ded_mode": dm,
-                          "ded_fixed": float(dfx), "sitelim_mode": sl, "limit_as_building": lab, "premium_basis": pb, "locnum_mode": lm,
-                          "userid1_from_extras": u1})
+                          "unknown_year": unk_y.strip(), "year_cap": int(ycap), "address_clean": aclean, "strip_unit_words": strip_u, "zip5": zip5,
+                          "currency": cur.strip().upper() or "USD", "country_default": ctry.strip().upper() or "US", "value_mode": vm, "fixed_value": float(fv),
+                          "use_default_codes": udc, "default_con": dcon.strip() or "0", "default_occ": docc.strip() or "0",
+                          "unknown_con": ucon.strip() or "0", "unknown_occ": uocc.strip() or "0", "cedant_name": ced, "cedant_id": cedid, "blanket_limit": blim,
+                          "blank_means_covered": bc, "bi_months": int(bim), "ded_mode": dm, "ded_fixed": float(dfx), "sitelim_mode": sl, "limit_as_building": lab,
+                          "ss_ff": ssff, "premium_basis": pb, "locnum_mode": lm, "locname_prefix": lpx, "userid1_from_extras": u1, "userid1_max": int(u1m),
+                          "acc_usertxt2_chars": int(ut2),
+                          "loc_constants": {str(r["LOC column"]): str(r["Value"]) for _, r in cedit.iterrows() if str(r["LOC column"]) not in ("", "nan", "None")}})
                 for p, _, _ in PERILS:
                     S[f"peril_{p}"] = p in chosen
                 st.rerun()
-        if st.button("Save these settings as my defaults", key="save_prefs"):
-            ss.lib.save_prefs(S)
+        b1, b2, b3 = st.columns([2, 3, 2])
+        if b1.button("Save these settings as my defaults", key="save_prefs"):
+            lib.save_prefs(S)
             flash("Saved. New sessions start with these settings.")
+            st.rerun()
+        pname = b2.text_input("Save as a preset", placeholder="Name, e.g. Cyber or Workers Comp", label_visibility="collapsed", key="preset_name")
+        if b3.button("Save as preset", key="save_preset", disabled=not pname.strip()):
+            lib.save_preset(pname.strip(), S)
+            S["preset"] = pname.strip()
+            ss.preset_ver += 1
+            flash(f"Saved preset '{pname.strip()}'. It now appears in the preset list.")
             st.rerun()
 
 
 def status_strip(res):
     qc, r = res["qc"], res["recon"]
-    fails = int((qc["Status"] == "FAIL").sum())
-    warns = int((qc["Status"] == "WARN").sum())
+    fails, open_w, acc_w = status_counts(res)
     kpis([("Locations", f"{len(res['work']):,}", f"{r['Policies']:,} policies", ""), ("Total TIV", money(r["Cleansed TIV"]), r["Currency"], ""),
           ("Must fix", f"{fails}", "critical checks failing", "bad" if fails else "good"),
-          ("Worth a look", f"{warns}", "warnings", "warn" if warns else "good")])
-    return fails, warns
+          ("Worth a look", f"{open_w}", "warnings" + (f" ({acc_w} accepted)" if acc_w else ""), "warn" if open_w else "good")])
+    return fails, open_w
 
 
 def page_review():
@@ -2621,80 +3097,298 @@ def page_review():
     st.markdown("##### Review")
     show_flash()
     res = get_result()
-    fails, warns = status_strip(res)
+    fails, open_w = status_strip(res)
     miss = missing_required()
     tr = res.get("total_rows", [])
     if tr:
         rows_txt = ", ".join(map(str, tr[:8])) + (" ..." if len(tr) > 8 else "")
+        c1, c2 = st.columns([6, 1.2])
         if ss.S.get("auto_totals", True):
-            c1, c2 = st.columns([6, 1.2])
-            c1.markdown(f'<div class="banner info">Excel row(s) <b>{rows_txt}</b> looked like totals (values, but no address or policy) and were left out so the TIV is not double counted.</div>',
+            c1.markdown(f'<div class="banner info">Excel row(s) <b>{rows_txt}</b> looked like totals (no address or policy) and were left out so the TIV is not double counted.</div>',
                         unsafe_allow_html=True)
             c2.button("Put it back", key="keep_tot", on_click=lambda: ss.S.update({"auto_totals": False}), **STRETCH)
         else:
-            c1, c2 = st.columns([6, 1.2])
             c1.markdown(f'<div class="banner warn">Excel row(s) <b>{rows_txt}</b> look like totals and are included. This double counts the TIV.</div>', unsafe_allow_html=True)
             c2.button("Leave out", key="drop_tot", type="primary", on_click=lambda: ss.S.update({"auto_totals": True}), **STRETCH)
     if miss:
         banner("Still needed before the files are usable: " + ", ".join(miss) + ". Map them in Columns.", "bad")
     elif fails:
         failing = res["qc"][res["qc"]["Status"] == "FAIL"]["Check"].tolist()
-        banner(f"{fails} critical issue(s) to fix: " + "; ".join(failing[:3]) + (" ..." if len(failing) > 3 else "") + ". Details on the Results page.", "bad")
+        banner(f"{fails} critical issue(s) to fix: " + "; ".join(failing[:3]) + (" ..." if len(failing) > 3 else "") + ". Fix them on the next page.", "bad")
     else:
-        banner("No critical issues. Review anything flagged below, then check the results.", "good")
+        banner("No critical issues. Review anything flagged below, then go to Check &amp; fix.", "good")
     columns_section()
     code_section("con", "Construction", res)
     code_section("occ", "Occupancy", res)
     sec_section(res)
     rows_section(res)
-    settings_section()
-    footer_nav("Upload", "Results", "Next: results")
+    settings_section(res)
+    footer_nav("Upload", "Check", "Next: check & fix")
 
 
-# ---- Results ----------------------------------------------------------------------------------------------------------
+# ---- Check & fix ------------------------------------------------------------------------------------------------------
 def _style_status(df):
     def colour(v):
         return {"FAIL": "background-color:#FBECEA;color:#7A1F16;font-weight:600", "WARN": "background-color:#FFF4DD;color:#7A5200",
-                "PASS": "color:#1E8E5A", "INFO": "color:#5A6B85"}.get(v, "")
+                "PASS": "color:#1E8E5A", "INFO": "color:#5A6B85", "ACCEPTED": "color:#5A6B85"}.get(v, "")
     try:
         return df.style.map(colour, subset=["Status"])
     except AttributeError:
         return df.style.applymap(colour, subset=["Status"])
 
 
-def page_results():
+def _row_nos(res, ids):
+    w = res["work"]
+    return w.loc[w["_id"].isin(ids), "_row"].tolist()
+
+
+def _set_edits(ids, fields, value):
     ss = st.session_state
-    st.markdown("##### Results")
+    for i in ids:
+        for fk in fields:
+            ss.edits.setdefault(int(i), {})[fk] = value
+
+
+def run_action(cid, act, res, ids, code=None):
+    """One-click fixes. Everything goes through settings or row edits, so it re-runs the whole cleanse and the checks."""
+    ss = st.session_state
+    k = act["kind"]
+    if k == "setting":
+        ss.S.update(act["set"])
+    elif k == "fill_down":
+        ss.S["fill_down"] = sorted(set(ss.S.get("fill_down") or []) | set(act["fields"]))
+    elif k == "exclude":
+        ss.S["exclude_rows"] = ", ".join(str(x) for x in sorted(parse_row_list(ss.S.get("exclude_rows", "")) | set(_row_nos(res, ids))))
+    elif k == "set_field":
+        _set_edits(ids, act["fields"], act["value"])
+    elif k == "expiry_plus_1y":
+        w = res["work"]
+        for _, r in w[w["_id"].isin(ids) & w["inc"].notna()].iterrows():
+            ss.edits.setdefault(int(r["_id"]), {})["Exp_Description"] = (r["inc"] + pd.DateOffset(years=1)).strftime("%Y-%m-%d")
+    elif k == "default_code" and code:
+        _set_edits(ids, [act["field"]], code)
+    ss.edit_rev += 1
+
+
+def collect_edits(view: pd.DataFrame, out: pd.DataFrame, ed_cols: list) -> dict:
+    """Compare the table before and after the user's typing -> {row id: {field key: new value}}. Only cells that changed."""
+    found = {}
+    for rid in view.index:
+        for fk, lab in ed_cols:
+            old, new = view.at[rid, lab], out.at[rid, lab]
+            if (pd.isna(old) and pd.isna(new)) or str(old) == str(new):
+                continue
+            val = "" if pd.isna(new) else str(new)
+            kind = EDIT_FIELDS[fk][2]
+            if kind.startswith("code"):
+                val = val.split(" - ")[0]
+            elif kind == "num" and val:
+                try:
+                    val = f"{float(val):.10g}" if fk in ("Lat", "Long") else f"{float(val):.2f}".rstrip("0").rstrip(".")
+                except ValueError:
+                    pass
+            found.setdefault(int(rid), {})[fk] = val
+    return found
+
+
+def _edit_table(cid, res, ids, fields):
+    """Editable table of the affected rows. Edits become row-level corrections."""
+    ss = st.session_state
+    w = res["work"]
+    sub = w[w["_id"].isin(ids)].head(300).copy()
+    if sub.empty:
+        return
+    have_sheet = (sub["Sheet"] != "").any()
+    edit_cols = [EDIT_FIELDS[f][1] for f in fields]
+    ctx = ["_row"] + (["Sheet"] if have_sheet else []) + [c for c in ("ACCNTNUM", "LOCNUM") if c not in edit_cols]
+    ctx += [c for c in ("Street (SOV)", "City (SOV)", "State (SOV)") if c not in edit_cols][:2] + ["TIV"]
+    ed_cols, cfg = [], {}
+    cbs = {"con": res["books"]["con"], "occ": res["books"]["occ"]}
+    for fk in fields:
+        label, col, kind = EDIT_FIELDS[fk]
+        if kind.startswith("code"):
+            cb = cbs[kind.split(":")[1]]
+            sub[label] = [_opt(c, cb) for c in sub[col]]
+            opts = cb.options() + [o for o in sub[label].unique() if o not in set(cb.options())]
+            cfg[label] = st.column_config.SelectboxColumn(label, options=opts, required=True, width="large")
+        elif kind == "num":
+            sub[label] = pd.to_numeric(sub[col], errors="coerce")
+            cfg[label] = st.column_config.NumberColumn(label, format="%.6f" if fk in ("Lat", "Long") else "%.0f", width="medium")
+        else:
+            sub[label] = sub[col].astype(str)
+            cfg[label] = st.column_config.TextColumn(label, width="medium")
+        ed_cols.append((fk, label))
+    view = sub[["_id"] + ctx + [lab for _, lab in ed_cols]].rename(columns={"_row": "Excel row", "ACCNTNUM": "Policy", "LOCNUM": "Loc no.",
+                                                                          "Street (SOV)": "Street", "City (SOV)": "City", "State (SOV)": "State"}).set_index("_id")
+    cfg["TIV"] = st.column_config.NumberColumn("TIV", format="%.0f")
+    n_all = len(ids)
+    st.markdown(f"**Affected rows** - type the correct values and press Apply" + (f"  ·  showing the first 300 of {n_all:,}; use the one-click fixes for the rest" if n_all > 300 else ""))
+    with st.form(f"fixform_{cid}_{ss.edit_rev}"):
+        out = st.data_editor(view, key=f"fixed_{cid}_{ss.edit_rev}", hide_index=True, **STRETCH, height=min(460, 40 + 35 * len(view)),
+                             disabled=[c for c in view.columns if c not in [lab for _, lab in ed_cols]], column_config=cfg)
+        go = st.form_submit_button("Apply my changes", type="primary")
+    if go:
+        found = collect_edits(view, out, ed_cols)
+        n_ch = 0
+        for rid, d in found.items():
+            ss.edits.setdefault(int(rid), {}).update(d)
+            n_ch += len(d)
+        if n_ch:
+            ss.edit_rev += 1
+            flash(f"Applied {n_ch} correction(s). The checks have been re-run.")
+        else:
+            flash("No changes to apply.", "warn")
+        st.rerun()
+
+
+def issue_panel(cid, res):
+    ss = st.session_state
+    sev, name, what, how, fields, actions = CHECKS[cid]
+    qrow = res["qc"][res["qc"]["ID"] == cid].iloc[0]
+    ids = res["issues"].get(cid, [])
+    st.markdown(f'<div class="fixcard"><h4>{name}<span class="pill {sev}">{sev}</span></h4>'
+                f'<div><b>{int(qrow["Rows"]):,}</b> row(s) affected &nbsp;·&nbsp; {cid}</div></div>', unsafe_allow_html=True)
+    st.markdown(f"**What it means.** {what}")
+    st.markdown(f"**How to fix.** {how}")
+    if actions:
+        st.markdown("**One-click fixes**")
+        for i, act in enumerate(actions):
+            k = act["kind"]
+            if k == "default_code":
+                cb = res["books"]["con" if act["field"] == "BLDGCLASS" else "occ"]
+                opts = cb.options()
+                c1, c2 = st.columns([3, 2])
+                pick = c1.selectbox(act["label"], opts, key=f"dc_{cid}_{ss.edit_rev}", label_visibility="visible")
+                if c2.button(f"Apply to all {len(ids):,} rows", key=f"act_{cid}_{i}", disabled=not ids):
+                    run_action(cid, act, res, ids, code=pick.split(" - ")[0])
+                    flash(f"Set {len(ids):,} row(s) to {pick}.")
+                    st.rerun()
+            elif k == "goto":
+                st.button(act["label"], key=f"act_{cid}_{i}", on_click=goto, args=(act["page"],))
+            else:
+                label = act["label"] + (f"  ({len(ids):,} rows)" if k in ("exclude", "set_field", "expiry_plus_1y") else "")
+                if st.button(label, key=f"act_{cid}_{i}", type="primary" if i == 0 else "secondary"):
+                    run_action(cid, act, res, ids)
+                    flash(f"Done: {act['label'].lower()}. The checks have been re-run.")
+                    st.rerun()
+    if fields and ids:
+        _edit_table(cid, res, ids, fields)
+    if sev != "Critical":
+        with st.expander("Accept this warning"):
+            st.markdown('<p class="note">If the data is right as it is, accept the warning. It stops counting against the account and is recorded, with your note, in the review workbook.</p>',
+                        unsafe_allow_html=True)
+            note = st.text_input("Why is this fine?", key=f"ack_note_{cid}", placeholder="e.g. Confirmed with the broker")
+            if st.button("Accept", key=f"ack_{cid}"):
+                ss.ack[cid] = note.strip() or "accepted"
+                flash(f"Accepted {cid}.")
+                st.rerun()
+
+
+def corrections_panel(res):
+    ss = st.session_state
+    n_cells = sum(len(v) for v in ss.edits.values())
+    with st.expander(f"Corrections made  ·  {n_cells}"):
+        if not n_cells:
+            st.markdown('<p class="note">Nothing yet. Corrections you make on this page are listed here, can be undone, and are written to the review workbook.</p>', unsafe_allow_html=True)
+            return
+        rowmap = dict(zip(ss.raw["_id"], ss.raw["_row"]))
+        recs = [{"Undo": False, "Excel row": rowmap.get(i), "Field": (EDIT_FIELDS.get(fk) or (FIELD_BY_KEY[fk][1],))[0], "New value": v, "_i": i, "_f": fk}
+                for i, d in ss.edits.items() for fk, v in d.items()]
+        df = pd.DataFrame(recs)
+        ed = st.data_editor(df.drop(columns=["_i", "_f"]), key=f"corr_{ss.edit_rev}", hide_index=True, **STRETCH, disabled=["Excel row", "Field", "New value"],
+                            height=min(360, 40 + 35 * len(df)))
+        c1, c2, c3 = st.columns([1.4, 1.4, 4])
+        if c1.button("Undo ticked", key="undo_ticked", disabled=not ed["Undo"].any()):
+            for j in ed.index[ed["Undo"]]:
+                i, fk = int(df.at[j, "_i"]), df.at[j, "_f"]
+                ss.edits.get(i, {}).pop(fk, None)
+                if not ss.edits.get(i):
+                    ss.edits.pop(i, None)
+            ss.edit_rev += 1
+            st.rerun()
+        if c2.button("Undo all", key="undo_all"):
+            ss.edits = {}
+            ss.S["fill_down"] = []
+            ss.edit_rev += 1
+            st.rerun()
+
+
+def fix_tab(res):
+    ss = st.session_state
+    qc = res["qc"]
+    show_info = st.checkbox("Also show informational checks", False, key="fix_info")
+    pool = qc[(qc["Status"].isin(["FAIL", "WARN"])) | ((qc["Status"] == "INFO") & show_info)]
+    open_ = pool[~pool["ID"].isin(ss.ack)]
+    accepted = pool[pool["ID"].isin(ss.ack)]
+    order = {"Critical": 0, "Warning": 1, "Info": 2}
+    open_ = open_.assign(_o=open_["Severity"].map(order)).sort_values(["_o", "ID"])
+    options = open_["ID"].tolist()
+    if not options:
+        banner("<b>Nothing left to fix.</b> Every critical check passes and every warning is fixed or accepted.", "good")
+    else:
+        word = {"Critical": "Must fix", "Warning": "Worth a look", "Info": "Info"}
+        lab = {r["ID"]: f"{word[r['Severity']]}  ·  {r['Check']}  ({int(r['Rows']):,})" for _, r in open_.iterrows()}
+        if ss.fix_cid not in options:
+            ss.fix_cid = options[0]
+        left, right = st.columns([2.2, 3.8], gap="large")
+        with left:
+            st.markdown(f"**{len(options)} to work through**")
+            rk = "fixsel_" + hashlib.md5("|".join(options).encode()).hexdigest()[:8]
+            sel = st.radio("Issues", options, index=options.index(ss.fix_cid), format_func=lambda i: lab[i], key=rk, label_visibility="collapsed")
+            ss.fix_cid = sel
+        with right:
+            issue_panel(sel, res)
+    if len(accepted):
+        with st.expander(f"Accepted warnings  ·  {len(accepted)}"):
+            for _, r in accepted.iterrows():
+                c1, c2 = st.columns([6, 1])
+                c1.markdown(f"**{r['ID']}** {r['Check']} ({int(r['Rows']):,} rows) &nbsp;·&nbsp; <span class='note'>{ss.ack.get(r['ID'], '')}</span>", unsafe_allow_html=True)
+                if c2.button("Reopen", key=f"reopen_{r['ID']}"):
+                    ss.ack.pop(r["ID"], None)
+                    st.rerun()
+    corrections_panel(res)
+
+
+def compare_with_last(res):
+    ss = st.session_state
+    acct = slug(ss.project.get("name", ""), "").lower()
+    if not acct:
+        return
+    prev = [h for h in ss.lib.history() if h.get("account") == acct and h.get("kind") == "export"]
+    if not prev:
+        return
+    h = prev[0]
+    r = res["recon"]
+    dl = (len(res["work"]) - h["locations"]) / h["locations"] if h.get("locations") else 0
+    dt_ = (r["Cleansed TIV"] - h["tiv"]) / h["tiv"] if h.get("tiv") else 0
+    tone = "warn" if abs(dt_) > 0.10 or abs(dl) > 0.10 else "info"
+    banner(f"<b>Compared with the last export of this account</b> ({h['on'][:10]}, {h.get('period') or 'no period'}, app v{h.get('app', '?')}): "
+           f"locations {h['locations']:,} &rarr; {len(res['work']):,} ({dl:+.1%}), TIV {money(h['tiv'])} &rarr; {money(r['Cleansed TIV'])} ({dt_:+.1%}).", tone)
+
+
+def page_check():
+    ss = st.session_state
+    st.markdown("##### Check & fix")
     show_flash()
     res = get_result()
     w, qc, r = res["work"], res["qc"], res["recon"]
-    fails = int((qc["Status"] == "FAIL").sum())
-    warns = int((qc["Status"] == "WARN").sum())
+    fails, open_w, acc_w = status_counts(res)
     geo = w["LAT"].notna().mean() if len(w) else 0
+    n_cells = sum(len(v) for v in ss.edits.values())
     if fails:
-        banner(f"<b>Needs attention.</b> {fails} critical check(s) failing. Fix them in Review, or export anyway if you accept the risk.", "bad")
-    elif warns:
-        banner(f"<b>Ready for RMS.</b> No critical issues. {warns} warning(s) are worth a look.", "good")
+        banner(f"<b>Needs attention.</b> {fails} critical check(s) failing. Work through them below, or export anyway if you accept the risk.", "bad")
+    elif open_w:
+        banner(f"<b>Ready for RMS.</b> No critical issues. {open_w} warning(s) are worth a look.", "good")
     else:
-        banner("<b>Ready for RMS.</b> Every check passed.", "good")
+        banner("<b>Ready for RMS.</b> Every critical check passes" + (f" and {acc_w} warning(s) were accepted." if acc_w else " and there are no open warnings."), "good")
     kpis([("Locations", f"{len(w):,}", f"{r['Policies']:,} policies", ""), ("Total TIV", money(r["Cleansed TIV"]), r["Currency"], ""),
-          ("Building", money(r["Building"]), "", ""), ("Contents", money(r["Contents"]), "", ""), ("Business income", money(r["BI"]), "", ""),
-          ("Coordinates", f"{geo:.0%}", "of locations", "good" if geo > .95 else "")])
-    tabs = st.tabs(["Checks", "Locations with issues", "Exposure", "Reconciliation", "Coordinates (optional)"])
+          ("Must fix", f"{fails}", "critical checks", "bad" if fails else "good"), ("Worth a look", f"{open_w}", "open warnings", "warn" if open_w else "good"),
+          ("Corrections", f"{n_cells}", "made by you", ""), ("Coordinates", f"{geo:.0%}", "of locations", "good" if geo > .95 else "")])
+    compare_with_last(res)
+    tabs = st.tabs(["Fix issues", "Exposure", "Reconciliation", "All checks", "Coordinates (optional)"])
     with tabs[0]:
-        only = st.checkbox("Hide passing checks", True)
-        t = qc[qc["Status"] != "PASS"] if only else qc
-        show_df(_style_status(t[["ID", "Check", "Severity", "Status", "Rows", "Example rows", "Note"]]))
+        fix_tab(res)
     with tabs[1]:
-        ids = sorted({x for s_ in w["Issues"] for x in s_.split() if x})
-        pick = st.selectbox("Filter by check", ["All"] + ids)
-        t = w[w["Issues"] != ""] if pick == "All" else w[w["Issues"].str.contains(pick)]
-        cols = ["_row", "ACCNTNUM", "LOCNUM", "Street (SOV)", "City (SOV)", "State (SOV)", "ZIP (SOV)", "TIV", "Issues"]
-        st.caption(f"{len(t):,} location(s)")
-        show_df(t[cols].rename(columns={"_row": "Excel row"}).head(2000))
-        if len(t):
-            st.download_button("Download these rows (CSV)", csv_bytes(t[cols].rename(columns={"_row": "Excel row"})), "issues.csv", "text/csv")
-    with tabs[2]:
         c1, c2 = st.columns(2, gap="large")
         with c1:
             st.markdown("**Top 10 locations by TIV**")
@@ -2710,13 +3404,30 @@ def page_results():
                     d = t.assign(label=t["code"] + " " + t["label"].str.slice(0, 22)).groupby("label")["tiv"].sum().sort_values(ascending=False).head(12)
                     st.markdown(f"**TIV by {lab} code**")
                     st.bar_chart(d)
-    with tabs[3]:
+            if res.get("default_codes"):
+                st.markdown(f'<p class="note">The preset uses one construction ({ss.S["default_con"]}) and occupancy ({ss.S["default_occ"]}) code for every location, so there is no split by code.</p>',
+                            unsafe_allow_html=True)
+    with tabs[2]:
         rows = [("SOV rows", f"{r['SOV rows']:,}"), ("Cleansed rows", f"{r['Cleansed rows']:,}"), ("Difference in location count", f"{r['Row difference']:,}"),
                 ("SOV TIV (mapped value columns)", f"{r['SOV TIV (mapped value columns)']:,.0f}"), ("Cleansed TIV", f"{r['Cleansed TIV']:,.0f}"),
                 ("Difference in TIV", f"{r['TIV difference']:,.0f}"), ("Prorated TIV", f"{r['Prorated TIV']:,.0f}"),
                 ("Prorated TIV (%)", f"{r['Prorated %']:.2f}%"), ("Blanket TIV added", f"{r['Blanket TIV']:,.0f}"),
                 ("Building", f"{r['Building']:,.0f}"), ("Contents", f"{r['Contents']:,.0f}"), ("Business income", f"{r['BI']:,.0f}"), ("Reason", r["Reasons"])]
         show_df(pd.DataFrame(rows, columns=["Item", "Value"]))
+    with tabs[3]:
+        only = st.checkbox("Hide passing checks", True)
+        t = qc.copy()
+        t.loc[t["ID"].isin(ss.ack) & (t["Status"] != "PASS"), "Status"] = "ACCEPTED"
+        t = t[t["Status"] != "PASS"] if only else t
+        show_df(_style_status(t[["ID", "Check", "Severity", "Status", "Rows", "Example rows", "Note"]]))
+        ids = sorted({x for s_ in w["Issues"] for x in s_.split() if x})
+        pick = st.selectbox("Show the locations behind a check", ["All with issues"] + ids)
+        tt = w[w["Issues"] != ""] if pick == "All with issues" else w[w["Issues"].str.contains(pick)]
+        cols = ["_row", "ACCNTNUM", "LOCNUM", "Street (SOV)", "City (SOV)", "State (SOV)", "ZIP (SOV)", "TIV", "Issues"]
+        st.caption(f"{len(tt):,} location(s)")
+        show_df(tt[cols].rename(columns={"_row": "Excel row"}).head(2000))
+        if len(tt):
+            st.download_button("Download these rows (CSV)", csv_bytes(tt[cols].rename(columns={"_row": "Excel row"})), "issues.csv", "text/csv")
     with tabs[4]:
         geo_tab(res)
     footer_nav("Review", "Export", "Next: export")
@@ -2757,57 +3468,193 @@ def geo_tab(res):
 
 
 # ---- Export -----------------------------------------------------------------------------------------------------------
+def log_export(kind, key):
+    ss = st.session_state
+    if key in ss.logged or ss.res is None:
+        return
+    ss.logged.add(key)
+    res, r = ss.res, ss.res["recon"]
+    fails, open_w, acc_w = status_counts(res)
+    ss.lib.log_export({"kind": "export", "account": slug(ss.project.get("name", ""), "").lower(), "name": ss.project.get("name", ""), "period": ss.project.get("period", ""),
+                       "lob": ss.project.get("lob", ""), "preset": ss.S.get("preset", ""), "file": ss.file_name, "locations": int(len(res["work"])),
+                       "policies": int(r["Policies"]), "tiv": float(r["Cleansed TIV"]), "fails": fails, "warns": open_w, "accepted": acc_w,
+                       "corrections": int(sum(len(v) for v in ss.edits.values())), "files": kind})
+
+
 def page_export():
     ss = st.session_state
     st.markdown("##### Export")
     show_flash()
     res = get_result()
     S, P = ss.S, ss.project
-    fails = int((res["qc"]["Status"] == "FAIL").sum())
+    fails, open_w, acc_w = status_counts(res)
     if fails:
         banner(f"{fails} critical check(s) are still failing. You can still download, but RMS may reject the files.", "bad")
     else:
-        banner("Ready for RMS.", "good")
+        banner("Ready for RMS." + (f" {open_w} open warning(s)." if open_w else ""), "good")
     c1, c2 = st.columns([2, 3], gap="large")
     with c1:
         sf = st.checkbox("Add storm-surge (SS) and fire-following (FF) copies", S["ss_ff"],
                          help="As the original 'Create SS FF' step: three copies of every location (base, _SS with flood terms as wind, _FF with fire terms as earthquake) "
                               "and matching ACC rows.")
         S["ss_ff"] = sf
+        fmt = st.selectbox("File format", ["csv", "txt"], index=["csv", "txt"].index(S.get("export_format", "csv")),
+                           format_func=lambda x: {"csv": "CSV (comma separated)", "txt": "TXT (tab separated, like your APD files)"}[x])
+        lay = st.selectbox("Columns", ["full", "apd"], index=["full", "apd"].index(S.get("export_layout", "full")),
+                           format_func=lambda x: {"full": "Full template (126 LOC / 31 ACC columns)", "apd": "Compact, as your APD files (83 LOC / 30 ACC columns)"}[x])
+        S["export_format"], S["export_layout"] = fmt, lay
         inc_raw = st.checkbox("Include the raw SOV in the review workbook", False)
-    base = file_base(P)
-    key = (ss.res_sig, bool(sf), inc_raw)
+    names = export_names(P, fmt)
+    key = (ss.res_sig, bool(sf), inc_raw, fmt, lay)
     if ss.exp.get("key") != key:
         loc, acc = (res["loc"], res["acc"]) if not sf else add_ss_ff(res["loc"], res["acc"])
-        ss.exp = {"key": key, "loc": loc, "acc": acc, "loc_csv": csv_bytes(loc), "acc_csv": csv_bytes(acc)}
+        loc, acc = layout_frames(loc, acc, lay)
+        ss.exp = {"key": key, "loc": loc, "acc": acc, "loc_csv": csv_bytes(loc, fmt), "acc_csv": csv_bytes(acc, fmt)}
     E = ss.exp
     with c2:
-        kpis([("LOC rows", f"{len(E['loc']):,}", f"{len(res['loc']):,} locations" + (" x 3" if sf else ""), ""),
+        kpis([("LOC rows", f"{len(E['loc']):,}", f"{len(res['work']):,} locations" + (" x 3" if sf else ""), ""),
               ("ACC rows", f"{len(E['acc']):,}", f"{res['recon']['Policies']:,} policies", ""), ("TIV", money(res["recon"]["Cleansed TIV"]), res["recon"]["Currency"], "")])
     st.markdown("**Downloads**")
     d1, d2, d3, d4 = st.columns(4)
-    d1.download_button("LOC file (.csv)", E["loc_csv"], f"{base}_LOC.csv", "text/csv", type="primary")
-    d2.download_button("ACC file (.csv)", E["acc_csv"], f"{base}_ACC.csv", "text/csv", type="primary")
+    d1.download_button("LOC file", E["loc_csv"], names["loc"], names["mime"], type="primary", on_click=log_export, args=("LOC", key + ("loc",)))
+    d2.download_button("ACC file", E["acc_csv"], names["acc"], names["mime"], type="primary", on_click=log_export, args=("ACC", key + ("acc",)))
     if d3.button("Build review workbook"):
         with st.spinner("Building the workbook..."):
-            E["xlsx"] = make_workbook(res, P, ss.mapping, ss.raw_info, E["loc"], E["acc"], ss.raw if inc_raw else None, ss.file_name)
+            E["xlsx"] = make_workbook(res, P, ss.mapping, ss.raw_info, E["loc"], E["acc"], ss.raw if inc_raw else None, ss.file_name, ss.ack)
     if E.get("xlsx"):
-        d3.download_button("Download workbook (.xlsx)", E["xlsx"], f"{base}_Cleansed.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    files = {f"{base}_LOC.csv": E["loc_csv"], f"{base}_ACC.csv": E["acc_csv"]}
+        d3.download_button("Download workbook (.xlsx)", E["xlsx"], names["xlsx"], "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           on_click=log_export, args=("workbook", key + ("xlsx",)))
+    files = {names["loc"]: E["loc_csv"], names["acc"]: E["acc_csv"]}
     if E.get("xlsx"):
-        files[f"{base}_Cleansed.xlsx"] = E["xlsx"]
+        files[names["xlsx"]] = E["xlsx"]
     zk = tuple(files)
     if E.get("zip_key") != zk:
         E["zip"], E["zip_key"] = make_zip(files), zk
-    d4.download_button("RMS package (.zip)", E["zip"], f"{base}_RMS_package.zip", "application/zip")
-    st.markdown('<p class="note">Build the workbook first to include it in the zip. The workbook holds the data assumptions, QC results, mapping and codes - keep it with the account.</p>',
-                unsafe_allow_html=True)
+    d4.download_button("RMS package (.zip)", E["zip"], names["zip"], "application/zip", on_click=log_export, args=("package", key + ("zip",)))
+    st.markdown('<p class="note">Build the workbook first to include it in the zip. The workbook holds the data assumptions, checks, corrections, mapping and codes - keep it with the account. '
+                'Each download is recorded in the Library history.</p>', unsafe_allow_html=True)
     t1, t2 = st.tabs(["LOC preview", "ACC preview"])
     with t1:
         show_df(E["loc"].head(200))
     with t2:
         show_df(E["acc"].head(200))
-    st.button("Back", key="exp_back", on_click=goto, args=("Results",))
+    st.button("Back", key="exp_back", on_click=goto, args=("Check",))
+
+
+# ---- Instructions -----------------------------------------------------------------------------------------------------
+def page_instructions():
+    ss = st.session_state
+    st.markdown("##### Instructions")
+    tabs = st.tabs(["Quick start", "The pages", "Fixing issues", "Presets", "Every check", "Settings", "FAQ", "Version history"])
+    with tabs[0]:
+        st.markdown(f"""
+**RMS Cleansing turns a raw SOV (statement of values) into the two files RMS needs: a location file (LOC) and an account file (ACC).**
+
+1. **Upload** the SOV exactly as received (xlsx, xlsm or csv). Choose the *line of business preset* (it is picked for you if the SOV looks like Commercial Auto). Add the account name and period.
+2. **Review** what the app was not sure about. Columns it recognises stay hidden. Confirm the mapping once and it is remembered for next time. Construction and occupancy are matched to RMS codes; check the ones it flags.
+3. **Check & fix** works through every error and warning with plain-English help, one-click fixes and an editable table of the affected rows.
+4. **Export** the LOC and ACC files, the review workbook (keep this with the account) and the package zip.
+
+**The golden rules**
+- Anything shown in red must be fixed before RMS import. Amber is worth a look; if it is right, *accept* it with a note.
+- *Confirm and remember* teaches the library. After a few SOVs most of Review is empty.
+- Your corrections never change the original file. They are listed under *Corrections made* and written to the workbook.
+""")
+    with tabs[1]:
+        st.markdown("""
+| Page | What you do there |
+|---|---|
+| **1 Upload** | Drop in the SOV. Pick the sheet and header row if the app got them wrong. Set the account name, period and preset. *Renewal?* teaches the app from last year's cleansed file. |
+| **2 Review** | **Columns** - confirm or change how SOV columns map. **Construction / Occupancy** - confirm RMS codes (or see the preset default). **Roof codes** - optional. **Rows** - exclude rows, remove duplicates, prorate rows with no address, spread a blanket amount. **Advanced settings** - dates, values, perils, deductibles, presets. |
+| **3 Check & fix** | **Fix issues** is the working screen. **Exposure** shows top locations and TIV splits. **Reconciliation** explains every difference between the SOV and the cleansed data. **All checks** lists every check and the locations behind it. **Coordinates** is an optional geocoder. |
+| **4 Export** | Choose SS/FF copies, file format and column layout. Download LOC, ACC, the review workbook and the zip. Each download is logged. |
+| **Library** | Everything the app has learned: column mappings, codes, geocodes, presets and the export history. Backup, restore and import your Repository workbook. |
+""")
+    with tabs[2]:
+        st.markdown("""
+**On Check & fix, pick an issue from the list on the left.** For each one you get:
+
+1. **What it means** and **how to fix it**, in plain English.
+2. **One-click fixes** - for example *Leave these rows out*, *Renumber 1, 2, 3 within each policy*, *Fill blanks from the row above*, *Set all of these to construction 44*. They change a setting or a whole group of rows and re-run every check.
+3. **An editable table of the affected rows.** Type the right value and press **Apply my changes**. Only the cells you change become corrections. Fixed rows drop out of the list.
+4. **Accept this warning** (amber and info only) when the data is right as it is. Add a note; it is recorded in the workbook.
+
+**Corrections made** (bottom of the tab) lists every change with an *Undo* tick box, and *Undo all*.
+
+*Tip:* fix the red ones first, then use the one-click fixes before editing rows by hand.
+""")
+    with tabs[3]:
+        rows = []
+        for name, p in {**BUILTIN_PRESETS, **{k: v["settings"] for k, v in ss.lib.d["presets"].items()}}.items():
+            rows.append({"Preset": name, "What it does": PRESET_HELP.get(name, "Saved by you from the Advanced settings.")})
+        st.markdown("A **preset** is a saved set of defaults for a type of SOV. Choose one on Upload (or in Advanced settings). Selecting a preset resets the settings it controls; your account name, excluded rows and corrections are kept.")
+        esc = lambda t: str(t).replace("|", "/")
+        st.markdown("\n".join(["| Preset | What it does |", "|---|---|"] + [f"| **{esc(r['Preset'])}** | {esc(r['What it does'])} |" for r in rows]))
+        st.markdown("""
+**Commercial Auto (APD) in detail** - taken from your APD files (locexp / accexp) and cleansing workbook, and tested against them:
+- Every vehicle is a location: LOCNUM runs 1, 2, 3 across the file, LOCNAME = number_VIN.
+- **Construction 44** (RMS *Automobiles - Personal*) and **occupancy 0** for every row, so there is nothing to review.
+- **Value 25,000** per vehicle and **deductible 750** for every peril; BI period 12 months.
+- Year built = model year, written as 01/01/yyyy. Address text is kept as it is.
+- USERID1 = Firm_Office_Program (29 characters), USERID2 = Amt_auto, USERTXT1/2 = Auto, DESIGNCODE 1, EQSLINS 1.
+- ACC: premium = the sum of *Compprem* per policy; LOB = ComAuto, or ComAuto_Programs for offices 10 and 23; USERTXT2 = first 3 characters of the policy; five peril rows per policy.
+- **SS and FF copies** on export: _SS copies keep the flood terms as windstorm; _FF copies keep the fire terms as earthquake. ACC gets one extra row each.
+- Files are tab-delimited .txt named locexp_ / accexp_ with your APD column layout.
+
+To make your own preset (for example Cyber), set the Advanced settings the way you want, type a name and press **Save as preset**.
+""")
+    with tabs[4]:
+        st.markdown("This table is generated from the same list the app uses to run the checks, so it is always current.")
+        esc = lambda t: str(t).replace("|", "/")
+        lines = ["| ID | Severity | Check | What it means | How to fix | One-click fixes |", "|---|---|---|---|---|---|"]
+        for cid, v in CHECKS.items():
+            lines.append(f"| {cid} | {v[0]} | **{esc(v[1])}** | {esc(v[2])} | {esc(v[3])} | {esc('; '.join(a['label'] for a in v[5]) or '-')} |")
+        st.markdown("\n".join(lines))
+    with tabs[5]:
+        st.markdown("""
+| Setting | What it does |
+|---|---|
+| **Dates in the SOV** | Month first (US) or day first (UK). Only affects text dates; real Excel dates are unambiguous. |
+| **Year built is written as** | 4-digit year, or 01/01/yyyy (as your APD files). *Unknown year* is what is written when the year is missing. *Cap year built* limits the year (0 = off). |
+| **Address text** | *Clean it* removes punctuation as the Excel tool did. *Keep it as it is* leaves the text alone. |
+| **Location values** | From the SOV, or one fixed value per location (Auto). |
+| **Default construction / occupancy** | Use one RMS construction and one ATC occupancy code for every location. |
+| **Perils to model** | EQ, WS, TO, FL, FR. A peril marked as excluded in the SOV is left blank for that location. |
+| **Blank exclusion flag means covered** | If an exclusion column is blank, the peril is treated as covered. |
+| **Site deductible** | From the SOV column, a fixed amount (under 1 = a percentage), or none. |
+| **Site limit** | Not set, the location TIV, or the SOV limit column. |
+| **Location numbers** | Use the SOV's, renumber within each policy, or number every location across the file. |
+| **Fixed LOC columns** | Values written wherever the SOV leaves a column blank (for example USERID2 = Amt_auto). |
+| **Blanket amount** (Review > Rows) | Spreads an amount over all locations pro rata. |
+| **Save as my defaults / Save as preset** | Remember these settings for every new session, or under a name. |
+""")
+    with tabs[6]:
+        st.markdown(f"""
+**Where is my work saved?** Mappings, codes and presets are saved when you press *Confirm and remember* or *Save*. They live in the Library file in `{ss.lib.dir}`. {'This folder is permanent.' if ss.lib.persistent else '**This folder is temporary** - ask IT for a permanent folder and set it as STORE_DIR, and use Library > Download backup meanwhile.'}
+Your SOV and corrections are only in this browser session. Download the review workbook to keep them.
+
+**Why did the app leave a row out?** Rows with a value but no address or policy number are treated as totals and left out so the TIV is not double counted. Review shows them with a *Put it back* button.
+
+**The mapping is wrong for a column.** Change it in Review > Columns, then *Confirm and remember* to fix it for next time.
+
+**A code is wrong for every future SOV.** Change it in Review > Construction (or Occupancy) and *Confirm and remember*.
+
+**Can I undo a correction?** Yes - Check & fix > Corrections made > Undo.
+
+**How do I do a renewal?** Upload this year's SOV. If the headers are the same or close (a year changed, different capitalisation) the mapping is automatic. To teach the app from last year's workbook, use *Renewal?* on Upload. The Check page also compares the result with your last export of the same account.
+
+**What does the geocoder do?** It is optional - RMS geocodes addresses itself on import. It is untested against your RMS tenant; use *Test one address* first.
+
+**Something looks wrong.** Check the version below, then tell the app owner the version, the SOV and what you expected.
+""")
+    with tabs[7]:
+        st.markdown(f"**Current version: {APP_VERSION}** ({APP_DATE}) &nbsp;·&nbsp; build `{BUILD}`")
+        for v, d, items in CHANGELOG:
+            st.markdown(f"**{v}** - {d}")
+            st.markdown("\n".join(f"- {i}" for i in items))
+        st.download_button("Download CHANGELOG.md", changelog_markdown().encode("utf-8"), "CHANGELOG.md", "text/markdown")
+        st.markdown(f'<p class="note">Library: {ss.lib.file} &nbsp;·&nbsp; {ss.lib.counts()["col_map"]:,} column mappings, {ss.lib.counts()["con"]:,} construction and {ss.lib.counts()["occ"]:,} occupancy descriptions, '
+                    f'{ss.lib.counts()["history"]:,} exports logged.</p>', unsafe_allow_html=True)
 
 
 # ---- Library ----------------------------------------------------------------------------------------------------------
@@ -2819,7 +3666,7 @@ def page_library():
     cnt = lib.counts()
     kpis([("Column mappings", f"{cnt['col_map']:,}", "headers the app recognises", ""), ("Construction", f"{cnt['con']:,}", "descriptions", ""),
           ("Occupancy", f"{cnt['occ']:,}", "descriptions", ""), ("Roof and other", f"{cnt['sec']:,}", "codes", ""),
-          ("Geocodes", f"{cnt['geo']:,}", "cached addresses", "")])
+          ("Presets", f"{len(lib.presets()):,}", f"{cnt['presets']} saved by you", ""), ("Exports logged", f"{cnt['history']:,}", "history", "")])
     banner(f"Stored in <b>{lib.file}</b>. " + ("" if lib.persistent else f"<b>Warning:</b> {lib.note} Use Backup below after each session."),
            "info" if lib.persistent else "bad")
     c1, c2 = st.columns(2, gap="large")
@@ -2843,19 +3690,41 @@ def page_library():
             ok = lib.restore(rb.getvalue())
             flash("Library restored." if ok else "That file is not a library backup.", "ok" if ok else "warn")
             st.rerun()
-    tabs = st.tabs(["Column mappings", "Construction", "Occupancy", "Roof and other"])
+    tabs = st.tabs(["History", "Presets", "Column mappings", "Construction", "Occupancy", "Roof and other"])
     with tabs[0]:
+        h = lib.history()
+        if not h:
+            st.markdown('<p class="note">No exports yet. Each download on the Export page is recorded here with the account, the app version and the totals.</p>', unsafe_allow_html=True)
+        else:
+            d = pd.DataFrame([{"When": e["on"], "By": e["by"], "Account": e.get("name", ""), "Period": e.get("period", ""), "Preset": e.get("preset", ""),
+                               "Locations": e.get("locations"), "Policies": e.get("policies"), "TIV": e.get("tiv"), "Must fix": e.get("fails"),
+                               "Open warnings": e.get("warns"), "Corrections": e.get("corrections"), "Files": e.get("files"), "App": e.get("app")} for e in h])
+            show_df(d.style.format({"TIV": "{:,.0f}", "Locations": "{:,.0f}", "Policies": "{:,.0f}"}))
+            st.download_button("Download history (CSV)", csv_bytes(d), "export_history.csv", "text/csv")
+    with tabs[1]:
+        rows = [{"Preset": k, "Type": "Built in" if k in BUILTIN_PRESETS else "Saved", "By": "" if k in BUILTIN_PRESETS else lib.d["presets"][k]["by"],
+                 "On": "" if k in BUILTIN_PRESETS else lib.d["presets"][k]["on"]} for k in lib.presets()]
+        show_df(pd.DataFrame(rows))
+        saved = list(lib.d["presets"])
+        if saved:
+            c1, c2 = st.columns([3, 1])
+            dp = c1.selectbox("Delete a saved preset", saved, key="del_preset")
+            if c2.button("Delete", key="del_preset_btn"):
+                lib.delete_preset(dp)
+                flash(f"Deleted preset '{dp}'.")
+                st.rerun()
+    with tabs[2]:
         q = st.text_input("Search", key="q_cols")
         rows = [{"SOV header": e["o"], "Maps to": FIELD_BY_KEY[e["f"]][1] if e["f"] in FIELD_BY_KEY else "- not used -", "By": e["by"], "On": e["on"]}
                 for e in lib.d["col_map"].values()]
         d = pd.DataFrame(rows, columns=["SOV header", "Maps to", "By", "On"])
         show_df(d[d["SOV header"].str.contains(q, case=False, na=False)] if q else d)
-    for tab, kind in ((tabs[1], "con"), (tabs[2], "occ")):
+    for tab, kind in ((tabs[3], "con"), (tabs[4], "occ")):
         with tab:
             q = st.text_input("Search", key=f"q_{kind}")
             d = pd.DataFrame([{"Description": e["d"], "Code": e["c"], "By": e["by"], "On": e["on"]} for e in lib.d[kind].values()], columns=["Description", "Code", "By", "On"])
             show_df(d[d["Description"].str.contains(q, case=False, na=False)] if q else d)
-    with tabs[3]:
+    with tabs[5]:
         q = st.text_input("Search", key="q_sec")
         d = pd.DataFrame([{"Field": e["m"], "Description": e["d"], "Code": e["c"], "By": e["by"], "On": e["on"]} for e in lib.d["sec"].values()],
                          columns=["Field", "Description", "Code", "By", "On"])
@@ -2877,10 +3746,11 @@ def main():
     nav()
     ss = st.session_state
     page = ss.page
-    if page not in ("Upload", "Library") and ss.raw is None:
+    if page not in ("Upload", "Library", "Instructions") and ss.raw is None:
         page = "Upload"
     try:
-        {"Upload": page_upload, "Review": page_review, "Results": page_results, "Export": page_export, "Library": page_library}[page]()
+        {"Upload": page_upload, "Review": page_review, "Check": page_check, "Export": page_export,
+         "Instructions": page_instructions, "Library": page_library}[page]()
     except st.errors.StreamlitAPIException:
         raise
     except Exception as e:  # keep the app usable and show something actionable
