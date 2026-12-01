@@ -1,0 +1,437 @@
+{
+ "format": "rms-cleansing-rules",
+ "schema": 2,
+ "engine": {
+  "app": "2.6.0",
+  "date": "2026-12-02",
+  "build": "rms-cleansing-v2.6.0-20261202"
+ },
+ "created": "2026-12-01 14:08:38",
+ "by": "oai",
+ "account": {
+  "name": "Avant",
+  "version": 1,
+  "rules_hash": "3b01d95489b0",
+  "description": "Avant (Commercial Auto, PD policies). Built from your 202512 workbook and final files: every vehicle is a location, value = the SOV value (25,000 where zero or '-'), deductible looked up from the policy suffix (PD1 1,000, PD2 2,500, PD5 5,000, PDX 10,000, -NY 1,000), all five perils, construction 45 / occupancy 0, year = model year (01/01/yyyy), location number = record number, location name = VIN (policy + number where the VIN has *), account name = the first location's name, ACC policy number cut to 17 characters, dd/mm/yyyy dates, no LOC currencies, site limit = value, SS and FF copies for every policy (all have flood). 87-column LOC and 28-column ACC layouts.",
+  "lob": "ComAuto_Programs",
+  "state": "frozen"
+ },
+ "project": {
+  "name": "Avant",
+  "period": "Q4 25",
+  "lob": "",
+  "prepared_by": "",
+  "checked_by": "",
+  "inception": "",
+  "expiry": "",
+  "notes": ""
+ },
+ "input": {
+  "file": "202512 Avant (raw columns).xlsx",
+  "size": null,
+  "sha256": null,
+  "sheets": [
+   {
+    "sheet": "Source Data",
+    "header_row": 1,
+    "rows": 11225,
+    "columns": 16
+   }
+  ],
+  "rows": 11225,
+  "geocoded_rows_used": 0
+ },
+ "columns": [
+  {
+   "header": "Customer Number",
+   "field": "-",
+   "field_label": "not used",
+   "source": "Account rules",
+   "example": "800001 | 800004 | 800009"
+  },
+  {
+   "header": "Policy Number",
+   "field": "ACCNTNUM",
+   "field_label": "Policy / account number",
+   "source": "Account rules",
+   "example": "CIC1003197-04-PD1 | CIC1003198-04-PD1 | CIC1003199-04-PD1"
+  },
+  {
+   "header": "Effective Date",
+   "field": "Incep_Description",
+   "field_label": "Policy effective date",
+   "source": "Account rules",
+   "example": "45962 | 45901 | 45717"
+  },
+  {
+   "header": "Expiration Date",
+   "field": "Exp_Description",
+   "field_label": "Policy expiry date",
+   "source": "Account rules",
+   "example": "46296 | 46266 | 46082"
+  },
+  {
+   "header": "Unit Number",
+   "field": "-",
+   "field_label": "not used",
+   "source": "Account rules",
+   "example": "3062812 | 3062814 | 3062817"
+  },
+  {
+   "header": "Active Date",
+   "field": "-",
+   "field_label": "not used",
+   "source": "Account rules",
+   "example": "45962 | 46001 | 45994"
+  },
+  {
+   "header": "Inactive Date",
+   "field": "-",
+   "field_label": "not used",
+   "source": "Account rules",
+   "example": "46296 | 45972 | 45962"
+  },
+  {
+   "header": "VIN",
+   "field": "Location Name description",
+   "field_label": "Location name",
+   "source": "Account rules",
+   "example": "1GDG5C1E75F905427 | 4LF4Y4824Y3509161 | 1TTF4820852014318"
+  },
+  {
+   "header": "Year",
+   "field": "Yearbuilt description",
+   "field_label": "Year built",
+   "source": "Account rules",
+   "example": "2005 | 2000 | 2006"
+  },
+  {
+   "header": "Make",
+   "field": "-",
+   "field_label": "not used",
+   "source": "Account rules",
+   "example": "GMC | Fontaine | Transcraft"
+  },
+  {
+   "header": "Value",
+   "field": "Building Value",
+   "field_label": "Building value",
+   "source": "Account rules",
+   "example": "9500 | 10000 | 5000"
+  },
+  {
+   "header": "Address",
+   "field": "Street_Description",
+   "field_label": "Street address",
+   "source": "Account rules",
+   "example": "101 Primrose Dr | 1091 Debra Dr | PO Box 1979"
+  },
+  {
+   "header": "City",
+   "field": "City_Description",
+   "field_label": "City",
+   "source": "Account rules",
+   "example": "Belle Chasse | Breaux Bridge | Elsa"
+  },
+  {
+   "header": "St",
+   "field": "State_Description",
+   "field_label": "State (code or name)",
+   "source": "Account rules",
+   "example": "LA | TX | OK"
+  },
+  {
+   "header": "Zip",
+   "field": "Postalcode_Original",
+   "field_label": "ZIP / postal code",
+   "source": "Account rules",
+   "example": "70037 | 70517 | 78543"
+  },
+  {
+   "header": "Premium",
+   "field": "Premium",
+   "field_label": "Premium",
+   "source": "Account rules",
+   "example": "97.04 | 48.600000000000009 | 0"
+  }
+ ],
+ "assumptions": {
+  "currency": "USD",
+  "country_default": "US",
+  "dayfirst": false,
+  "date_out": "%d/%m/%Y",
+  "year_format": "legacy",
+  "unknown_year": "0",
+  "year_cap": 0,
+  "strip_unit_words": false,
+  "address_clean": "light",
+  "zip5": false,
+  "peril_EQ": true,
+  "peril_WS": true,
+  "peril_TO": true,
+  "peril_FL": true,
+  "peril_FR": true,
+  "blank_means_covered": true,
+  "bi_months": 12,
+  "uncovered_zeros": false,
+  "ded_mode": "column",
+  "ded_fixed": 0.0,
+  "sitelim_mode": "tiv",
+  "limit_as_building": false,
+  "value_mode": "sov",
+  "fixed_value": 0.0,
+  "use_default_codes": true,
+  "default_con": "45",
+  "default_occ": "0",
+  "unknown_con": "0",
+  "unknown_occ": "0",
+  "premium_basis": "sum",
+  "premium_abs": false,
+  "locnum_mode": "global",
+  "locnum_prefix": "",
+  "locname_mode": "sov",
+  "userid1_from_extras": true,
+  "userid1_max": 29,
+  "userid1_parts": [],
+  "loc_constants": {
+   "USERID1": "AUI_10_Avant",
+   "USERID2": "AMT_Auto",
+   "USERTXT1": "Auto",
+   "USERTXT2": "Auto"
+  },
+  "acc_constants": {
+   "USERDEF1": "ComAuto_Programs",
+   "USERDEF2": "AUI",
+   "USERTXT1": "Avant",
+   "LOBNAME": "ComAuto_Programs"
+  },
+  "lob_rule": {},
+  "acc_usertxt2_chars": 3,
+  "acc_name_mode": "first_locname",
+  "designcode_mode": "wind_flood_policy",
+  "fill_down": [],
+  "fix_territories": false,
+  "cedant_name": "Amtrust",
+  "cedant_id": "1",
+  "blanket_limit": "",
+  "ss_ff": true,
+  "ss_scope": "flood_policies",
+  "copies_designcode": "0",
+  "skip_checks": [
+   "Q35"
+  ],
+  "lob_perils": {},
+  "excl_tokens": [],
+  "bldgs_min": 1,
+  "loc_text_copy": {},
+  "occ_from_con": false,
+  "unknown_year_offset": 0,
+  "exp_default_days": 0,
+  "eqslins_mode": "constant",
+  "acc_usertxt1_lob": false,
+  "combined_ded": "0",
+  "cv_extras": false,
+  "ded_suffix_table": {
+   "PD1": 1000,
+   "PD2": 2500,
+   "PD5": 5000,
+   "PDX": 10000,
+   "PD1-NY": 1000,
+   "PD-NY": 1000,
+   "PD2-NY": 1000,
+   "NT": 1000,
+   "EX": 1000,
+   "MI": 1000,
+   "NT-NY": 1000,
+   "EX-NY": 1000
+  },
+  "value_zero_default": 25000.0,
+  "locname_star_fallback": true,
+  "city_digit_blank": true,
+  "loc_blank_cols": [
+   "NUMBLDGS",
+   "NUMSTORIES",
+   "FLOORAREA"
+  ],
+  "loc_currency_blank": true,
+  "omit_cv23": true,
+  "policynum_chars": 17,
+  "copies_sitelim_zero": true,
+  "export_format": "csv",
+  "export_layout": "avant",
+  "file_loc": "locexp_{base}.{ext}",
+  "file_acc": "accexp_{base}.{ext}"
+ },
+ "codes": {
+  "construction": [],
+  "occupancy": [],
+  "roof_and_other": {}
+ },
+ "run": {
+  "exclude_rows": "",
+  "drop_duplicates": false,
+  "prorate": false,
+  "blanket_amt": 0.0,
+  "blanket_on": "Building",
+  "blanket_basis": "Building",
+  "auto_totals": true,
+  "corrections": [],
+  "accepted_warnings": {}
+ },
+ "description": [
+  [
+   "Identifiers",
+   "Policies are identified by 'Policy Number'."
+  ],
+  [
+   "Identifiers",
+   "Location number: numbered 1, 2, 3 across the whole file."
+  ],
+  [
+   "Identifiers",
+   "Location name: taken from 'VIN' (the location number where blank). Where the name contains * it is replaced by policy number + location number."
+  ],
+  [
+   "Identifiers",
+   "ACC account name: the name of the policy's first location."
+  ],
+  [
+   "Identifiers",
+   "USERID1 is built from the firm (no column mapped), office (no column mapped) and program (no column mapped) when they are mapped."
+  ],
+  [
+   "Identifiers",
+   "Fixed ACC columns: USERDEF1 = ComAuto_Programs, USERDEF2 = AUI, USERTXT1 = Avant, LOBNAME = ComAuto_Programs."
+  ],
+  [
+   "Values",
+   "A location's value is building ('Value') + contents (no column mapped) + business income (no column mapped)."
+  ],
+  [
+   "Values",
+   "Where the value is zero, blank or text such as '-', 25,000 is used."
+  ],
+  [
+   "Values",
+   "Values are in USD; business income carries a 12-month period of indemnity."
+  ],
+  [
+   "Values",
+   "Premium ('Premium') is added up over each policy's rows."
+  ],
+  [
+   "Cover",
+   "Perils modelled: EQ, WS, TO, FL, FR."
+  ],
+  [
+   "Deductibles",
+   "The site deductible is looked up from the policy suffix: PD1 = 1,000, PD2 = 2,500, PD5 = 5,000, PDX = 10,000, PD1-NY = 1,000, PD-NY = 1,000, PD2-NY = 1,000, NT = 1,000, EX = 1,000, MI = 1,000, NT-NY = 1,000, EX-NY = 1,000."
+  ],
+  [
+   "Deductibles",
+   "The site limit equals the location's value."
+  ],
+  [
+   "Building",
+   "Every location gets construction code 45 and occupancy code 0."
+  ],
+  [
+   "Building",
+   "Year built ('Year') is written as 01/01/yyyy; unknown becomes 01/01/9999."
+  ],
+  [
+   "Building",
+   "A blank or 0 number of buildings becomes 1."
+  ],
+  [
+   "Address",
+   "Street, city and county are kept exactly as in the SOV."
+  ],
+  [
+   "Address",
+   "A blank country becomes US. A city that starts with a number is left blank."
+  ],
+  [
+   "Dates",
+   "Dates in the SOV are read month first (mm/dd/yyyy) and written as dd/mm/yyyy."
+  ],
+  [
+   "LOC columns",
+   "Fixed LOC columns (used where the SOV is blank): USERID1 = AUI_10_Avant, USERID2 = AMT_Auto, USERTXT1 = Auto, USERTXT2 = Auto."
+  ],
+  [
+   "LOC columns",
+   "Always blank: NUMBLDGS, NUMSTORIES, FLOORAREA."
+  ],
+  [
+   "LOC columns",
+   "No currency is written on the LOC file."
+  ],
+  [
+   "LOC columns",
+   "DESIGNCODE on the main rows: 1 when the account has wind and flood, else 0 (SS engine); on the SS and FF copies it is 0."
+  ],
+  [
+   "Files",
+   "Files are CSV (comma separated, .csv) in the 'Avant layout (87 LOC / 28 ACC columns)' layout, named locexp_{base}.{ext} and accexp_{base}.{ext}."
+  ],
+  [
+   "Files",
+   "Storm-surge (_SS) copies are made for policies with flood cover only; fire-following (_FF) copies for every policy."
+  ],
+  [
+   "Checks",
+   "Checks switched off: Q35 (Top 10 locations by TIV are complete)."
+  ]
+ ],
+ "outputs": {
+  "format": "csv",
+  "layout": "avant",
+  "loc": {
+   "file": "locexp_Avant_Q4_25.csv",
+   "rows": 33675,
+   "columns": 87,
+   "sha256": "f4e187d99b0c830d0d3d5a92407b45323f094bc4be45cb94276f2432669e0831"
+  },
+  "acc": {
+   "file": "accexp_Avant_Q4_25.csv",
+   "rows": 1120,
+   "columns": 28,
+   "sha256": "08244c1a73cef071d4d9c5b306f519bae64b96ea8fb8875be624a5af55b3f272"
+  }
+ },
+ "control_totals": {
+  "headline": "Control totals agree: the final LOC and ACC files match the cleansed data, and every difference from the SOV is explained.",
+  "ok": true,
+  "rows": [
+   {
+    "measure": "Locations",
+    "sov": 11225.0,
+    "cleansed": 11225.0,
+    "final": 11225.0,
+    "status": "OK"
+   },
+   {
+    "measure": "Accounts (policies)",
+    "sov": 160.0,
+    "cleansed": 160.0,
+    "final": 160.0,
+    "status": "OK"
+   },
+   {
+    "measure": "TIV (USD)",
+    "sov": 507558348.0,
+    "cleansed": 507733348.0,
+    "final": 507733348.0,
+    "status": "Explained"
+   },
+   {
+    "measure": "Premium (USD)",
+    "sov": 4462679.65,
+    "cleansed": 4462679.65,
+    "final": 4462679.65,
+    "status": "OK"
+   }
+  ]
+ }
+}
