@@ -42,9 +42,13 @@ import streamlit as st
 # Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
 # The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
 # ----------------------------------------------------------------------------------------------------------------------
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.6.1"
 APP_DATE = "2026-12-02"
 CHANGELOG = [
+    ("2.6.1", "2026-12-02", [
+        "Fixed: 2.6.0 would not start on Posit Connect (Python 3.11): the FAQ text 'Where is my work saved?' had a backslash inside an f-string expression, which Python 3.12 allows and 3.11 refuses (SyntaxError). "
+        "The sentence is now built outside the f-string. No other logic changed - the files this version makes are identical to 2.6.0.",
+    ]),
     ("2.6.0", "2026-12-02", [
         "Rules rebuilt from the ground up. An account is its rules: mapping, every assumption and the codes. They are saved the moment you change them - there is no Save button - and a numbered version is frozen automatically "
         "the first time you download, so every output names the exact rules that made it. Edit, see the result, download: nothing to remember.",
@@ -6091,8 +6095,10 @@ An **account** is its **rules** - three things, all explicit:
             lines.append("")
         st.markdown("\n".join(lines))
     with tabs[6]:
+        store_note = ("This folder is permanent." if ss.lib.persistent else
+                      "**This folder is temporary** - ask IT for a permanent folder and set it as STORE_DIR, and keep each output's Rules file (and the Excel rules file from the Rules page) meanwhile.")
         st.markdown(f"""
-**Where is my work saved?** Mappings, assumptions and codes are saved to the account in the Library file in `{ss.lib.dir}` the moment you apply them. {'This folder is permanent.' if ss.lib.persistent else '**This folder is temporary** - ask IT for a permanent folder and set it as STORE_DIR, and keep each output\'s Rules file (and the Excel rules file from the Rules page) meanwhile.'}
+**Where is my work saved?** Mappings, assumptions and codes are saved to the account in the Library file in `{ss.lib.dir}` the moment you apply them. {store_note}
 Your SOV, corrections and accepted warnings are only in this browser session; they are written into the Rules file and the review workbook when you download. Download the Rules file to keep them.
 
 **I changed an assumption by mistake.** The rules bar shows *What changed since v4* with *Discard these changes*. Or open Rules > Versions and restore any earlier version.
