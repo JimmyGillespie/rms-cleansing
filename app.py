@@ -42,9 +42,21 @@ import streamlit as st
 # Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
 # The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
 # ----------------------------------------------------------------------------------------------------------------------
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.9.0"
 APP_DATE = "2026-12-03"
 CHANGELOG = [
+    ("2.9.0", "2026-12-03", [
+        "Fix all at once. Every issue on Check & fix has 'Fix all N affected rows at once': set a value, clear it, trim it, keep the first N characters or cut a ZIP to 5 digits - on EVERY affected row, not only the first 300 shown in the table. "
+        "Above the list, 'Fix everything at once' shows every one-click fix with a tick box and applies the ticked ones together, and 'Accept all open warnings' accepts the rest in one go.",
+        "ZIP codes: the one-click ZIP fix did nothing for ZIP codes with a trailing hyphen (72012-), which is how the Affordable Homes bordereau holds 1,043 of its ZIP codes. The fix only switched on 'ZIP codes cut to 5 digits', "
+        "which was already on, and that rule did not know a stray hyphen. It does now (72012- becomes 72012, a lone hyphen becomes blank). A one-click fix that is already switched on now says so instead of looking like a button that does nothing.",
+        "Add columns to a field. Review > Columns has 'Fields fed by more than one column': pick a field (for example Premium) and add any number of SOV columns to it. It shows how the columns combine (values and premium are added, text is the first non-blank column), "
+        "the total of the added columns, and saves the choice to the account.",
+        "Affordable Homes: the raw bordereau column names are now part of the account - premium = buildprem1 + bppprem1 + olotprem1 + bincprem1, building = build1 + openlot1, contents = bpp1 + inlmar1, BI = businc1, stated TIV = section1 - "
+        "checked row by row against your 202606 workbook (premium 1,877,491, TIV 373,932,448). The 'deductible' column (all 0) no longer overrides ded1. "
+        "New assumption 'Windstorm deductible from a % in the wind column': 5% in wind1 is the windstorm and tornado deductible (0.05), as in the workbook (155 rows). A saved Affordable Homes is offered these with one button; nothing is changed silently.",
+        "An SOV is matched to an account by comparing fields, not header names, so an account that knows several header names for one field (the Affordable Homes pivot names and the raw bordereau names) is still recognised.",
+    ]),
     ("2.8.0", "2026-12-03", [
         "Text cleaning (new group of assumptions, saved with the account), built from the Excel Cleansing Tool's AutoClean_AddressData. One rule per field - location name, street address, city, county, account / insured name - sets: "
         "which characters stay (leave as is / remove commas / as the Excel tool / letters, numbers, spaces and hyphens / letters, numbers and spaces only), words to remove (Suite, Unit, Floor, Building, County ... any list), accents, "
@@ -298,7 +310,7 @@ DEFAULTS = {
     "year_format": "year", "unknown_year": "0", "year_cap": 0, "strip_unit_words": True, "address_clean": "full", "zip5": True,
     "peril_EQ": True, "peril_WS": True, "peril_TO": True, "peril_FL": True, "peril_FR": True,
     "blank_means_covered": True, "bi_months": 12, "uncovered_zeros": False,
-    "ded_mode": "column", "ded_fixed": 0.0, "sitelim_mode": "none", "limit_as_building": True,
+    "ded_mode": "column", "ded_fixed": 0.0, "wind_pct_ded": False, "sitelim_mode": "none", "limit_as_building": True,
     "value_mode": "sov", "fixed_value": 0.0,
     "use_default_codes": False, "default_con": "0", "default_occ": "0", "unknown_con": "0", "unknown_occ": "0",
     "premium_basis": "sum", "premium_abs": False,
@@ -332,6 +344,8 @@ SETTING_INFO = {
     "blank_means_covered": ("Blank exclusion flag = covered", "If an exclusion column is blank the peril is covered."), "bi_months": ("BI period of indemnity (months)", ""),
     "uncovered_zeros": ("Zero-fill uncovered perils", "Uncovered perils still get CV2 / CV3 = 0, POI and combined deductible filled (as in the DOL files)."),
     "ded_mode": ("Site deductible from", "'column' = SOV deductible, 'fixed' = a fixed amount, 'none' = 0."), "ded_fixed": ("Fixed deductible", "Under 1 = a percentage."),
+    "wind_pct_ded": ("Windstorm deductible from a % in the wind column", "A percentage in the wind / hail column (for example 5% in the Affordable Homes wind1 column) is the windstorm and tornado deductible (0.05). "
+                     "Rows with no % there use the site deductible; the other perils always use the site deductible."),
     "sitelim_mode": ("Site limit", "'none', 'tiv' or 'column'."), "limit_as_building": ("Limit is the building value", "When a row has no values the Limit is used as building value."),
     "value_mode": ("Location values", "'sov' = from the SOV, 'fixed' = one fixed value per location."), "fixed_value": ("Fixed value per location", ""),
     "use_default_codes": ("Use default construction and occupancy", "One construction and one occupancy code for every location."),
@@ -851,6 +865,11 @@ _AUTO_COMMON = {"use_default_codes": True, "default_con": "44", "default_occ": "
                 "export_format": "txt", "ss_ff": True, "acc_usertxt2_chars": 3,
                 "lob_rule": {"field": "UwOfc", "values": ["10", "23"], "yes": "ComAuto_Programs", "no": "ComAuto"},
                 "loc_constants": {"USERID2": "Amt_auto", "USERTXT1": "Auto", "USERTXT2": "Auto", "NUMSTORIES": "0", "FLOORAREA": "0"}}
+# the raw bordereau (exposuredetail) column names, checked row by row against the 202606 workbook:
+#   building = build1 + openlot1, contents = bpp1 + inlmar1, BI = businc1, premium = buildprem1 + bppprem1 + olotprem1 + bincprem1, stated TIV = section1
+_AFF_RAW_COLS = [("build1", "Building Value"), ("openlot1", "Building Value"), ("bpp1", "Content Value"), ("inlmar1", "Content Value"), ("businc1", "BI Value"),
+                 ("buildprem1", "Premium"), ("bppprem1", "Premium"), ("olotprem1", "Premium"), ("bincprem1", "Premium"), ("section1", "TIV_Description"), ("description", "ACCNTNAME"),
+                 ("deductible", "-"), ("use", "-"), ("location", "-"), ("buildno1", "-"), ("loc1", "-"), ("olcnt1", "-"), ("form", "-"), ("protection", "-")]
 _AFF_COLS = [("policynbr", "ACCNTNUM"), ("lob", "LOB"), ("effdate", "Incep_Description"), ("Clean address", "Street_Description"), ("city", "City_Description"), ("county", "County_Description"),
              ("state", "State_Description"), ("Clean Zip", "Postalcode_Original"), ("wind1", "Wind Hail Exclusion"), ("yearbuilt", "Yearbuilt description"),
              ("construction", "Construction Description"), ("WS Y/N", "-"), ("WS Ded", "Wind Deductible"), ("ded1", "Deductible"), ("buildcnt1", "No of Buildings description"),
@@ -861,6 +880,7 @@ _AFF_COLS = [("policynbr", "ACCNTNUM"), ("lob", "LOB"), ("effdate", "Incep_Descr
              ("FLCV1VAL", "-"), ("FLCV2VAL", "-"), ("FLV3VAL", "-"), ("FLSITEDED", "-"), ("EQ_POLICYTYPE", "-"), ("WS_POLICYTYPE", "-"), ("SC_POLICYTYPE", "-"), ("FL_POLICYTYPE", "-"),
              ("FR_POLICYTYPE", "-"),
              ("address", "Street_Description"), ("zip", "Postalcode_Original")]            # the last two are the raw bordereau names
+_AFF_COLS = _AFF_COLS + _AFF_RAW_COLS
 _DOL_COLS = [(h, ("ACCNTNAME" if h == "Insured Name" else f)) for h, f in _DOL_COLS]
 _AVANT_COLS = [("Customer Number", "-"), ("Policy Number", "ACCNTNUM"), ("Effective Date", "Incep_Description"), ("Expiration Date", "Exp_Description"), ("Unit Number", "-"),
                ("Active Date", "-"), ("Inactive Date", "-"), ("VIN", "Location Name description"), ("Year", "Yearbuilt description"), ("Make", "-"), ("Value", "Building Value"),
@@ -890,14 +910,14 @@ BUILTIN_PROFILES = {
     "Affordable Homes": {"description": "Affordable Homes (property programs). Built from your 202603 workbook and final files: values are building / contents / time element, earthquake and flood only for IM policies, "
                                         "wind and tornado where the wind column says included, fire always; construction text gives the RMS class (Frame 1, Masonry 2, mobile home and N/A 5A) and the occupancy; "
                                         "location number AUI + sequence; expiry = inception + 365 days; dd/mm/yyyy dates; 143-column LOC and 31-column ACC layouts. "
-                                        "Mapped from the cleaned 'Source Data and Calcs' tab - map the raw bordereau value columns the first time you use one.",
+                                        "Maps both the cleaned 'Source Data and Calcs' tab and the raw bordereau (premium is the four premium columns added, a % in the wind column is the windstorm deductible).",
                          "lob": "Property_Programs", "columns": _AFF_COLS,
                          "settings": {"use_default_codes": False, "limit_as_building": False, "ded_mode": "column", "locnum_mode": "global",
                                       "locnum_prefix": "AUI", "locname_mode": "locnum", "acc_name_mode": "policy", "address_clean": "light", "strip_unit_words": False,
                                       "year_format": "legacy", "unknown_year_offset": 3, "exp_default_days": 365, "bldgs_min": 0, "date_out": "%d/%m/%Y",
                                       "lob_perils": {"EQ": ["IM"], "FL": ["IM"]}, "excl_tokens": ["WIND EXCL."], "occ_from_con": True, "eqslins_mode": "occ_residential",
                                       "loc_text_copy": {"USERTXT1": "Construction Description"}, "ss_ff": True, "ss_scope": "flood_policies", "designcode_mode": "wind_flood_policy",
-                                      "export_format": "txt", "export_layout": "aff", "file_loc": "loc_{base}_FINAL.{ext}", "file_acc": "acc_{base}_FINAL.{ext}", "skip_checks": ["Q29", "Q35"],
+                                      "export_format": "txt", "export_layout": "aff", "file_loc": "loc_{base}_FINAL.{ext}", "file_acc": "acc_{base}_FINAL.{ext}", "skip_checks": ["Q29", "Q35"], "wind_pct_ded": True,
                                       "acc_usertxt1_lob": True, "cedant_name": "", "premium_basis": "sum", "combined_ded": "", "cv_extras": True, "acc_usertxt2_chars": 3,
                                       "loc_constants": {"USERID1": "10_RVIC_Affordable", "USERID2": "AMT_monoProp", "NUMSTORIES": "0", "FLOORAREA": "0"},
                                       "acc_constants": {"USERDEF1": "Property_Programs", "USERDEF2": "AUI", "USERDEF4": "Affordable", "LOBNAME": "Property_Programs"}},
@@ -928,7 +948,11 @@ BUILTIN_UPDATES = {"Avant": {"rev": "2.7.0", "settings": {"zip5": True, "loc_cur
                              "note": "Built-in Avant rules updated in 2.7.0"},
                    "DOL": {"rev": "2.7.1", "settings": {"date_out": "%d/%m/%Y"},
                            "text": "Dates in the LOC and ACC are written dd/mm/yyyy (UK) instead of mm/dd/yyyy.",
-                           "note": "Built-in DOL rules updated in 2.7.1: UK dates"}}
+                           "note": "Built-in DOL rules updated in 2.7.1: UK dates"},
+                   "Affordable Homes": {"rev": "2.9.0", "settings": {"wind_pct_ded": True}, "columns": _AFF_RAW_COLS,
+                                        "text": "The raw bordereau columns are mapped (premium = buildprem1 + bppprem1 + olotprem1 + bincprem1, building = build1 + openlot1, contents = bpp1 + inlmar1, BI = businc1, the all-zero deductible column is ignored), "
+                                                "and a % in the wind column (5%) is the windstorm deductible. Columns you have already mapped are never changed.",
+                                        "note": "Built-in Affordable Homes rules updated in 2.9.0: raw bordereau columns, premium from four columns, wind % deductible"}}
 
 
 def new_profile(name: str, spec: dict | None = None, builtin: bool = False) -> dict:
@@ -980,15 +1004,36 @@ def merge_overrides(base: dict, extra: dict) -> dict:
     return out
 
 
+def us_zip5(x) -> str:
+    """US ZIP -> 5 digits: 77521-2291, 775212291, 77521 2291 and a stray 77521- all become 77521; 2108 becomes 02108; a lone hyphen is blank. Anything else comes back unchanged (without spaces)."""
+    d = re.sub(r"\s", "", str(x if x is not None else ""))
+    t = d.strip("-.,;:/")
+    if not t:
+        return ""
+    if re.fullmatch(r"\d{9}", t):
+        return t[:5]
+    m = re.fullmatch(r"(\d{5})-?\d{4}", t)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"\d{5}", t):
+        return t
+    if re.fullmatch(r"\d{1,4}", t):
+        return t.zfill(5)
+    return d
+
+
 def detect_profile(columns, profiles: dict):
-    """Which account does this SOV look like? -> (name, score) using the share of a profile's mapped headers found in the SOV."""
+    """Which account does this SOV look like? -> (name, score): the share of the account's FIELDS that the SOV has a column for (an account may know several header names for one field)."""
     have = {canon_key(c) for c in columns}
     best, score = "General", 0.0
     for name, p in profiles.items():
-        keys = [k for k, e in p.get("columns", {}).items() if e.get("f") not in ("-", "", None)]
-        if len(keys) < 4:
+        by_field = {}
+        for k, e in p.get("columns", {}).items():
+            if e.get("f") not in ("-", "", None):
+                by_field.setdefault(e["f"], []).append(k)
+        if len(by_field) < 4:
             continue
-        sc = sum(1 for k in keys if k in have) / len(keys)
+        sc = sum(1 for ks in by_field.values() if any(k in have for k in ks)) / len(by_field)
         if sc > score:
             best, score = name, sc
     return (best, score) if score >= 0.6 else ("General", score)
@@ -1159,10 +1204,11 @@ HISTORY_MAX = 500
 
 NEW_KEYS_270 = ("row_rules",)
 NEW_KEYS_280 = ("text_rules",)
+NEW_KEYS_290 = ("wind_pct_ded",)
 
 
 class Library:
-    VERSION = 6
+    VERSION = 7
     FUZZY_HEADER = 0.9
 
     def __init__(self, folder: str | None = None):
@@ -1271,8 +1317,8 @@ class Library:
                                                          "An upgrade rule in 2.4 / 2.5 had changed it every time the app started. Change it back on the Rules page if you chose it on purpose.", "summary": []})
         for p_ in d.get("profiles", {}).values():          # v2.6: every saved account knows which content is its current version, and stores every assumption explicitly
             Library.ensure_frozen(p_)
-        if d.get("v", 1) < 6:                              # v2.7 / v2.8 added assumptions: a saved account with no unsaved changes must not look changed because of them
-            new_keys = (NEW_KEYS_270 + NEW_KEYS_280) if d.get("v", 1) < 5 else NEW_KEYS_280
+        if d.get("v", 1) < 7:                              # v2.7 / v2.8 added assumptions: a saved account with no unsaved changes must not look changed because of them
+            new_keys = (NEW_KEYS_270 + NEW_KEYS_280 + NEW_KEYS_290) if d.get("v", 1) < 5 else ((NEW_KEYS_280 + NEW_KEYS_290) if d.get("v", 1) < 6 else NEW_KEYS_290)
             for p_ in d.get("profiles", {}).values():
                 if p_.get("frozen_hash") is None:
                     continue
@@ -1597,19 +1643,22 @@ class Library:
 
     # -- built-in updates ----------------------------------------------------------------------------------------------
     def builtin_update_pending(self, name: str):
-        """-> {setting: new value} when a SAVED copy of a built-in account lacks rules the app now ships; None otherwise."""
+        """-> {"settings": {...}, "columns": {...}} when a SAVED copy of a built-in account lacks rules the app now ships; None otherwise."""
         up, stored = BUILTIN_UPDATES.get(name), self.d["profiles"].get(name)
         if not up or not stored or stored.get("builtin_rev") == up["rev"]:
             return None
         eff = profile_effective_settings(stored)
-        return {k: v for k, v in up["settings"].items() if eff.get(k) != v} or None
+        sett = {k: v for k, v in (up.get("settings") or {}).items() if eff.get(k) != v}
+        have = stored.get("columns") or {}
+        cols = {canon_key(h): {"o": h, "f": f} for h, f in (up.get("columns") or []) if canon_key(h) not in have}          # only columns the account does not know yet: yours are never changed
+        return {"settings": sett, "columns": cols} if (sett or cols) else None
 
     def resolve_builtin_update(self, name: str, apply: bool):
         up = BUILTIN_UPDATES[name]
         diff = self.builtin_update_pending(name)
         if apply and diff:
             eff = profile_effective_settings(self.d["profiles"][name])
-            self.working_update(name, settings={**eff, **diff}, note=up["note"])
+            self.working_update(name, columns=(diff["columns"] or None), settings=({**eff, **diff["settings"]} if diff["settings"] else None), note=up["note"])
         p = self._stored_or_new(name)
         p["builtin_rev"] = up["rev"]
         self._store(p)
@@ -2592,7 +2641,7 @@ CHECKS = {
             "Add the missing parts.", _ADDR, []),
     "Q12": ("Critical", "US state recognised", "The state is not a US state code or name.", "Type the 2-letter state code.", ["State_Description"], []),
     "Q13": ("Warning", "Country recognised", "The country is not recognised.", "Type the country name or 2-letter code.", ["Country Description"], []),
-    "Q14": ("Warning", "US ZIP is 5 digits", "A US ZIP code is not 5 digits (for example 77521-2291).", "Cut ZIP+4 codes to 5 digits with one click, or type the 5-digit ZIP.", ["Postalcode_Original"],
+    "Q14": ("Warning", "US ZIP is 5 digits", "A US ZIP code is not 5 digits (for example 77521-2291).", "Cut ZIP+4 codes (77521-2291), codes with a stray hyphen (77521-) and 4-digit codes to 5 digits with one click, or use Fix all affected rows at once, or type the 5-digit ZIP.", ["Postalcode_Original"],
             [{"kind": "setting", "label": "Cut ZIP codes to 5 digits (77521-2291 becomes 77521)", "set": {"zip5": True}}]),
     "Q15": ("Warning", "PO Box addresses", "A PO Box cannot be placed on a building; it usually geocodes to the post office.",
             "Replace with the physical address if you have it, otherwise accept the warning.", _ADDR, []),
@@ -3102,15 +3151,7 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         d = re.sub(r"\s", "", x)
         if d in ("99999", "00000"):
             return ""
-        if S["zip5"]:
-            if re.fullmatch(r"\d{9}", d):
-                return d[:5]
-            m = re.fullmatch(r"(\d{5})-?\d{4}", d)
-            if m:
-                return m.group(1)
-            if re.fullmatch(r"\d{1,4}", d):
-                return d.zfill(5)
-        return d
+        return us_zip5(d) if S["zip5"] else d
     zipc = pd.Series(np.where(cntry == "US", zraw.map(zip_us) if n else zraw, zraw), index=R.index)
     zip_bad = (cntry == "US") & (zipc != "") & ~zipc.str.fullmatch(r"\d{5}")
 
@@ -3261,6 +3302,9 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     ded_wind = ded
     if "Wind Deductible" in W and S["ded_mode"] == "column":
         ded_wind = uniq_map(g("Wind Deductible"), parse_ded).astype(float).fillna(ded)
+    if S.get("wind_pct_ded") and S["ded_mode"] == "column" and "Wind Hail Exclusion" in W:          # a % in the wind column (5%) is the windstorm / tornado deductible
+        wind_pct = uniq_map(g("Wind Hail Exclusion"), lambda x: parse_ded(x) if "%" in x else np.nan).astype(float)
+        ded_wind = wind_pct.fillna(ded_wind)
 
     # ---- 9. assemble LOC ---------------------------------------------------------------------------------------------
     cur = S["currency"]
@@ -4388,7 +4432,7 @@ _KEYS_BY_GROUP = {
     "ident": "locnum_mode locnum_prefix locname_mode locname_star_fallback acc_name_mode acc_usertxt1_lob acc_usertxt2_chars policynum_chars lob_rule userid1_from_extras userid1_max userid1_parts acc_constants cedant_name cedant_id blanket_limit",
     "values": "value_mode fixed_value limit_as_building value_zero_default currency bi_months premium_basis premium_abs",
     "cover": "peril_EQ peril_WS peril_TO peril_FL peril_FR blank_means_covered excl_tokens lob_perils uncovered_zeros",
-    "terms": "ded_mode ded_fixed ded_suffix_table sitelim_mode",
+    "terms": "ded_mode ded_fixed wind_pct_ded ded_suffix_table sitelim_mode",
     "build": "use_default_codes default_con default_occ unknown_con unknown_occ occ_from_con bldgs_min year_format unknown_year unknown_year_offset year_cap",
     "addr": "address_clean strip_unit_words zip5 country_default city_digit_blank fix_territories",
     "text": "text_rules",
@@ -4415,7 +4459,7 @@ _CHOICES = {
     "date_out": {"%d/%m/%Y": "dd/mm/yyyy (UK)", "%m/%d/%Y": "mm/dd/yyyy (US)", "%Y-%m-%d": "yyyy-mm-dd (ISO)"},
     "eqslins_mode": {"constant": "From the fixed LOC columns", "occ_residential": "0 when the occupancy is residential (1), else 1"},
 }
-_BOOL = "dayfirst strip_unit_words zip5 peril_EQ peril_WS peril_TO peril_FL peril_FR blank_means_covered uncovered_zeros limit_as_building use_default_codes premium_abs userid1_from_extras fix_territories ss_ff occ_from_con acc_usertxt1_lob cv_extras locname_star_fallback city_digit_blank loc_currency_blank omit_cv23 copies_sitelim_zero".split()
+_BOOL = "dayfirst strip_unit_words zip5 wind_pct_ded peril_EQ peril_WS peril_TO peril_FL peril_FR blank_means_covered uncovered_zeros limit_as_building use_default_codes premium_abs userid1_from_extras fix_territories ss_ff occ_from_con acc_usertxt1_lob cv_extras locname_star_fallback city_digit_blank loc_currency_blank omit_cv23 copies_sitelim_zero".split()
 _INT = "year_cap bi_months bldgs_min userid1_max acc_usertxt2_chars policynum_chars unknown_year_offset exp_default_days".split()
 _FLOAT = "ded_fixed fixed_value value_zero_default".split()
 _TEXT = "currency country_default unknown_year default_con default_occ unknown_con unknown_occ locnum_prefix cedant_name cedant_id blanket_limit combined_ded copies_designcode file_loc file_acc".split()
@@ -4574,6 +4618,8 @@ def describe_rules(S: dict, cols: dict | None = None) -> list:
         add("Deductibles", "The site deductible is looked up from the policy suffix: " + ", ".join(f"{k} = {float(v):,.0f}" for k, v in S["ded_suffix_table"].items()) + ".")
     else:
         add("Deductibles", f"The site deductible comes from {c('Deductible')} (for 1,000/2,500 the last number is used; a % is read as a percentage)." + (f" Windstorm and tornado use {c('Wind Deductible')}." if cols.get("Wind Deductible") else ""))
+    if S.get("wind_pct_ded"):
+        add("Deductibles", f"A percentage in the wind column ({ci('Wind Hail Exclusion')}), such as 5%, is the windstorm and tornado deductible (written 0.05); rows with no % there use the site deductible.")
     add("Deductibles", {"none": "No site limit is written.", "tiv": "The site limit equals the location's value.", "column": f"The site limit comes from {c('Limit')}."}[S["sitelim_mode"]])
     if S["use_default_codes"]:
         add("Building", f"Every location gets construction code {S['default_con']} and occupancy code {S['default_occ']}.")
@@ -5195,7 +5241,7 @@ def init_state():
                  ("map_ver", 0), ("project", {**PROJECT_DEFAULTS, "prepared_by": _who()}), ("ov", {"con": {}, "occ": {}, "sec": {}}),
                  ("edit_rev", 0), ("res", None), ("res_sig", None), ("exp", {}), ("msg", None), ("file_bytes", None), ("sheets", []),
                  ("sheet_sel", []), ("sheet_dims", {}), ("header_override", 0), ("edits", {}), ("ack", {}), ("logged", set()),
-                 ("fix_cid", None), ("profile_ver", 0), ("profile_locked", False), ("map_samples", {}), ("acct_sel", None), ("replay", None), ("replay_result", None), ("file_sha", None)):
+                 ("fix_cid", None), ("addcols_n", 0), ("profile_ver", 0), ("profile_locked", False), ("map_samples", {}), ("acct_sel", None), ("replay", None), ("replay_result", None), ("file_sha", None)):
         ss.setdefault(k, v)
 
 
@@ -5377,7 +5423,7 @@ def set_raw(raw, info):
     det, score = detect_profile(_source_cols(), profiles())      # an SOV that looks like a known account selects its profile by itself
     if not ss.profile_locked and det != ss.S.get("profile") and det != "General":
         use_profile(det)
-        flash(f"This SOV matches the '{det}' account ({score:.0%} of its headers), so that account's mapping file was applied. You can change it below.")
+        flash(f"This SOV matches the '{det}' account ({score:.0%} of its fields), so that account's mapping file was applied. You can change it below.")
 
 
 def use_profile(name: str):
@@ -6078,6 +6124,69 @@ def columns_section():
                     ss.map_src[c_] = "Profile"
                 touch_columns(changed)
                 st.rerun()
+        add_columns_panel(cols)
+
+
+_COMBINE_HOW = {"first": "the first column that has a value is used (a column holding 0 counts as a value)", "sum": "the columns are added together", "join": "the columns are joined with a space",
+                "list": "the columns are tried in order"}
+
+
+def _col_total(c):
+    ss = st.session_state
+    memo = ss.setdefault("coltot", {})
+    key = (ss.file_id, tuple(ss.sheet_sel), len(ss.raw), c)
+    if key not in memo:
+        v, _ = num_series(ss.raw[c])
+        memo[key] = float(v.fillna(0).sum())
+    return memo[key]
+
+
+def add_columns_panel(cols):
+    """Put several SOV columns into one field - for example buildprem1 + bppprem1 + olotprem1 + bincprem1 = Premium."""
+    ss = st.session_state
+    st.markdown("**Fields fed by more than one column**")
+    by = {}
+    for c in cols:
+        k = ss.mapping.get(c)
+        if k in FIELD_BY_KEY:
+            by.setdefault(k, []).append(c)
+    multi = {k: v for k, v in by.items() if len(v) > 1}
+    if multi:
+        lines = []
+        for k, v in multi.items():
+            f = FIELD_BY_KEY[k]
+            tot = ""
+            if f[3] == "num" and f[4] == "sum":
+                tot = " = **" + format(sum(_col_total(c) for c in v), ",.0f") + "**"
+            lines.append("- **" + f[1] + "** = " + " + ".join("`" + c + "`" for c in v) + tot + "  ·  " + _COMBINE_HOW[f[4]])
+        st.markdown("\n".join(lines))
+    else:
+        st.markdown('<p class="note">None yet. A field can be fed by several columns - for example Premium by the four premium columns of a bordereau. Add them below.</p>', unsafe_allow_html=True)
+    n = ss.addcols_n
+    fopts = [field_option(f[0]) for f in FIELDS]
+    with st.form(f"addcols_form_{n}"):
+        c1, c2 = st.columns([2, 5])
+        fld = c1.selectbox("Field", fopts, index=fopts.index(field_option("Premium")), key=f"addcols_f_{n}")
+        pick = c2.multiselect("Columns to add", cols, key=f"addcols_c_{n}", format_func=lambda c: c + "   (now: " + (FIELD_BY_KEY[ss.mapping[c]][1] if ss.mapping.get(c) in FIELD_BY_KEY else "not used") + ")")
+        go = st.form_submit_button("Add these columns to the field", type="primary")
+    st.markdown('<p class="note">A column can feed one field, so adding a column moves it from the field it was on. To take a column off a field, set it to "- not used -" in the table above (tick Show all columns). The choice is saved to the account.</p>', unsafe_allow_html=True)
+    if go:
+        if not pick:
+            flash("Pick at least one column to add.", "warn")
+        else:
+            key = OPTION_TO_KEY[fld]
+            changed = {c: key for c in pick if ss.mapping.get(c, "") != key}
+            if changed:
+                ss.mapping.update(changed)
+                for c_ in changed:
+                    ss.map_src[c_] = "Profile"
+                touch_columns(changed)
+                ss.map_ver += 1
+                flash("Added " + ", ".join(changed) + " to " + FIELD_BY_KEY[key][1] + (" and saved it to " + ss.S["profile"] + "." if real_account() else " (this SOV has no account yet, so it applies to this session only)."))
+            else:
+                flash("Those columns already feed that field.", "warn")
+            ss.addcols_n += 1
+            st.rerun()
 
 
 def _opt(code, cb):
@@ -6339,6 +6448,134 @@ def collect_edits(view: pd.DataFrame, out: pd.DataFrame, ed_cols: list) -> dict:
     return found
 
 
+BULK_METHODS = {"set": "Set every row to this value", "clear": "Clear the value", "zip5": "Cut to a 5-digit ZIP (77521-2291 and 77521- become 77521)",
+                "digits": "Keep the digits only", "first_n": "Keep the first N characters", "trim": "Trim spaces and stray - . , ; : / at the ends"}
+
+
+def _bulk_methods(fk):
+    kind = EDIT_FIELDS[fk][2]
+    if kind.startswith("code"):
+        return ["set"]
+    if kind == "num":
+        return ["set", "clear"]
+    return (["zip5"] if fk == "Postalcode_Original" else []) + ["set", "clear", "trim", "first_n"] + (["digits"] if fk == "Postalcode_Original" else [])
+
+
+def bulk_new_value(method, cur, value="", n=0):
+    """The corrected text for one row. cur = what the SOV holds now."""
+    cur = "" if cur is None or (isinstance(cur, float) and cur != cur) else str(cur)
+    if method == "set":
+        return str(value)
+    if method == "clear":
+        return ""
+    if method == "zip5":
+        return us_zip5(cur)
+    if method == "digits":
+        return re.sub(r"\D", "", cur)
+    if method == "first_n":
+        return cur[:max(int(n), 0)]
+    if method == "trim":
+        return re.sub(r"\s+", " ", cur).strip(" -.,;:/")
+    return cur
+
+
+def bulk_fix_panel(cid, res, ids, fields):
+    """Fix EVERY affected row of an issue at once - the table below only holds the first 300 and is edited one cell at a time."""
+    ss = st.session_state
+    n_all = len(ids)
+    with st.expander(f"Fix all {n_all:,} affected rows at once", expanded=(n_all > 300)):
+        st.markdown('<p class="note">Choose what to do to the field on every affected row. You see what would change before anything is applied; it is recorded as corrections (listed below and undoable).</p>', unsafe_allow_html=True)
+        fk = st.selectbox("Field", fields, format_func=lambda f: EDIT_FIELDS[f][0], key=f"bk_f_{cid}")
+        label, col, kind = EDIT_FIELDS[fk]
+        method = st.selectbox("What to do", _bulk_methods(fk), format_func=lambda m: BULK_METHODS[m], key=f"bk_m_{cid}_{fk}")
+        value, nchars = "", 0
+        if method == "set":
+            if kind.startswith("code"):
+                cb = res["books"][kind.split(":")[1]]
+                value = st.selectbox("Code", cb.options(), key=f"bk_v_{cid}_{fk}").split(" - ")[0]
+            else:
+                value = st.text_input("Value", key=f"bk_v_{cid}_{fk}")
+        if method == "first_n":
+            nchars = int(st.number_input("Number of characters", min_value=1, value=5, step=1, key=f"bk_n_{cid}_{fk}"))
+        w = res["work"]
+        sub = w[w["_id"].isin(ids)]
+        cur_vals = dict(zip(sub["_id"], sub[col]))
+        change = {}
+        for rid, cur in cur_vals.items():
+            new = bulk_new_value(method, cur, value, nchars)
+            if kind == "num":
+                old = "" if cur is None or (isinstance(cur, float) and cur != cur) else f"{float(cur):.10g}"
+                if new and parse_num(new) != parse_num(new):
+                    new = old
+            else:
+                old = "" if cur is None or (isinstance(cur, float) and cur != cur) else str(cur)
+            if str(new) != old:
+                change[int(rid)] = (old, str(new))
+        ex = [f"{a or '(blank)'} becomes {b or '(blank)'}" for a, b in list(change.values())[:5]]
+        if method == "set" and not str(value).strip() and kind != "num":
+            st.markdown('<p class="note">Type the value to set.</p>', unsafe_allow_html=True)
+        elif change:
+            st.markdown(f"**{len(change):,}** of {n_all:,} rows would change, for example: " + "; ".join(ex))
+        else:
+            st.markdown("No row would change.")
+        if st.button(f"Apply to {len(change):,} rows", key=f"bk_go_{cid}", type="primary", disabled=not change or (method == "set" and kind == "num" and parse_num(value) != parse_num(value))):
+            for rid, (old, new) in change.items():
+                ss.edits.setdefault(rid, {})[fk] = new
+            ss.edit_rev += 1
+            flash(f"Applied to {len(change):,} rows: {BULK_METHODS[method].lower()} ({label}). The checks have been re-run.")
+            st.rerun()
+
+
+BULK_SAFE = {"setting", "fill_down", "text_preset"}              # change a setting only, never a value: ticked by default in 'Fix everything at once'
+
+
+def bulk_plan(res, open_ids):
+    """Every one-click fix of every open issue that would change something, in the order of the issues."""
+    ss = st.session_state
+    plan = []
+    for cid in open_ids:
+        ids = res["issues"].get(cid, [])
+        for i, act in enumerate(CHECKS[cid][5]):
+            k = act["kind"]
+            if k in ("goto", "default_code") or not ids:
+                continue
+            if k == "setting" and all(ss.S.get(a_) == b_ for a_, b_ in act["set"].items()):
+                continue
+            if k == "fill_down" and set(act["fields"]) <= set(ss.S.get("fill_down") or []):
+                continue
+            plan.append({"cid": cid, "i": i, "act": act, "rows": len(ids), "on": i == 0 and k in BULK_SAFE})
+    return plan
+
+
+def bulk_panel(res, open_):
+    """Check & fix: apply every ticked one-click fix together, and accept every open warning in one go."""
+    ss = st.session_state
+    plan = bulk_plan(res, open_["ID"].tolist())
+    warns = [c for c, s_ in zip(open_["ID"], open_["Severity"]) if s_ != "Critical"]
+    if not plan and not warns:
+        return
+    with st.expander(f"Fix everything at once  ·  {len(plan)} one-click fix(es), {len(warns)} open warning(s)"):
+        if plan:
+            st.markdown('<p class="note">Tick the fixes to apply and press the button - they are applied together and every check is re-run once. Fixes that only change a setting are ticked; fixes that change or remove rows are not.</p>', unsafe_allow_html=True)
+            df = pd.DataFrame({"Apply": [p["on"] for p in plan], "Issue": [f"{p['cid']} - {CHECKS[p['cid']][1]}" for p in plan], "Fix": [p["act"]["label"] for p in plan], "Rows": [p["rows"] for p in plan]})
+            sig = hashlib.md5("|".join(f"{p['cid']}{p['i']}{p['rows']}" for p in plan).encode()).hexdigest()[:8]
+            ed = st.data_editor(df, key=f"bulkplan_{sig}_{ss.edit_rev}", hide_index=True, **STRETCH, disabled=["Issue", "Fix", "Rows"], height=min(420, 40 + 35 * len(df)),
+                                column_config={"Apply": st.column_config.CheckboxColumn("Apply", width="small"), "Rows": st.column_config.NumberColumn(format="%d", width="small")})
+            picked = [p for p, on in zip(plan, ed["Apply"]) if on]
+            if st.button(f"Apply {len(picked)} ticked fix(es)", key="bulk_apply", type="primary", disabled=not picked):
+                for p in picked:
+                    run_action(p["cid"], p["act"], res, res["issues"].get(p["cid"], []))
+                flash(f"Applied {len(picked)} fix(es). Every check has been re-run.")
+                st.rerun()
+        if warns:
+            note = st.text_input("Note for the accepted warnings", key="bulk_ack_note", placeholder="Optional note, e.g. reviewed with the broker")
+            if st.button(f"Accept all {len(warns)} open warning(s)", key="bulk_accept", help="Only warnings and information - critical checks can never be accepted. They are recorded in the review workbook and the Rules file."):
+                for c_ in warns:
+                    ss.ack[c_] = note.strip() or "accepted in bulk"
+                flash(f"Accepted {len(warns)} warning(s).")
+                st.rerun()
+
+
 def _edit_table(cid, res, ids, fields):
     """Editable table of the affected rows. Edits become row-level corrections."""
     ss = st.session_state
@@ -6413,6 +6650,9 @@ def issue_panel(cid, res):
         st.markdown("**One-click fixes**")
         for i, act in enumerate(actions):
             k = act["kind"]
+            if k == "setting" and all(ss.S.get(a_) == b_ for a_, b_ in act["set"].items()):          # already on: say so, rather than show a button that changes nothing
+                st.markdown(f'<p class="note">✓ {act["label"]} - already switched on, so the rows still listed hold something this rule cannot read. Use <b>Fix all affected rows at once</b> below.</p>', unsafe_allow_html=True)
+                continue
             if k == "default_code":
                 cb = res["books"]["con" if act["field"] == "BLDGCLASS" else "occ"]
                 c1, c2 = st.columns([3, 2])
@@ -6430,6 +6670,7 @@ def issue_panel(cid, res):
                     flash(f"Done: {act['label'].lower()}. The checks have been re-run.")
                     st.rerun()
     if fields and ids:
+        bulk_fix_panel(cid, res, ids, fields)
         _edit_table(cid, res, ids, fields)
     if sev != "Critical":
         with st.expander("More: this check never applies to the account"):
@@ -6478,6 +6719,7 @@ def fix_tab(res):
     order = {"Critical": 0, "Warning": 1, "Info": 2}
     open_ = open_.assign(_o=open_["Severity"].map(order)).sort_values(["_o", "ID"])
     options = open_["ID"].tolist()
+    bulk_panel(res, open_)
     ss["fix_next"] = {c: (options[i + 1] if i + 1 < len(options) else (options[i - 1] if i else None)) for i, c in enumerate(options)}
     if not options:
         banner("<b>Nothing left to fix.</b> Every critical check passes and every warning is fixed or accepted.", "good")
@@ -6994,7 +7236,7 @@ def page_instructions():
         st.markdown("""
 An **account** is its **rules** - three things, all explicit:
 - **Mapping** - for every SOV column, the field it feeds (or "not used").
-- **Assumptions** - every setting (78 of them), grouped by what they do. Each shows its meaning and the app's default. They are stored in full, so a later change to an app default can never alter an old account.
+- **Assumptions** - every setting (79 of them), grouped by what they do. Each shows its meaning and the app's default. They are stored in full, so a later change to an app default can never alter an old account.
 - **Codes** - the construction, occupancy and roof code chosen for a description.
 
 **Saved as you go.** A mapping row, a code choice or an assumption group saves to the account the moment you apply it. The account then has a *working copy* ahead of its last version: the rules bar says "version v4 - changes saved automatically" and lists what changed, and **&#9670;** marks each changed assumption.
@@ -7027,6 +7269,8 @@ An **account** is its **rules** - three things, all explicit:
 4. **Accept this warning** (amber and info only) when the data is right as it is, or **Switch the check off** for the account if it never applies (it is saved with the account's rules).
 
 **Corrections made** lists every change with an *Undo* tick box, and *Undo all*.
+
+**Fix many rows at once.** Under the one-click fixes, *Fix all N affected rows at once* sets, clears, trims or cuts the field on *every* affected row - not only the 300 shown in the table. It shows how many rows would change, with an example, before you apply it (for a ZIP: *Cut to a 5-digit ZIP*). Above the list, *Fix everything at once* lists every one-click fix with a tick box and applies the ticked ones together; *Accept all open warnings* accepts every warning and information item in one go (critical checks can never be accepted).
 """)
     with tabs[4]:
         esc = lambda t: str(t).replace("|", "/")
@@ -7075,7 +7319,7 @@ Your SOV, corrections and accepted warnings are only in this browser session; th
 
 **Avant: how are non-PD policies removed?** The built-in Avant account has the row rule *Remove non-PD policies*: any row whose policy suffix does not start with PD is deleted (CIC1006608-00-PD5 and CIC1003197-04-PD1-NY stay; -NT, -EX, -MI and policies with no suffix go). If you saved Avant before 2.7.0 the Rules page offers the new built-in rules with one button, and changes nothing until you press it.
 
-**ZIP codes: 77521-2291 should be 77521.** The assumption *ZIP codes cut to 5 digits* does this for US ZIP codes (it also reads 775212291 and 77521 2291, and pads 2108 to 02108). It is on by default and on for Avant. If the ZIP check (Q14) still flags rows, press its one-click fix.
+**ZIP codes: 77521-2291 should be 77521.** The assumption *ZIP codes cut to 5 digits* does this for US ZIP codes (it also reads 775212291, 77521 2291 and a stray 77521-, and pads 2108 to 02108). It is on by default and on for Avant. If the ZIP check (Q14) still flags rows, the ZIP holds something the rule cannot read: use *Fix all affected rows at once* on that issue (for example *Cut to a 5-digit ZIP*).
 
 **Negative premium (check Q27).** A negative premium is usually a cancellation. Press *Set negative premiums to 0* or *Delete rows with a negative premium*: the choice is saved as a row rule with the account, applied every time, and the control totals explain the difference from the SOV.
 
@@ -7098,6 +7342,10 @@ Your SOV, corrections and accepted warnings are only in this browser session; th
 **What does 'cut at a whole word' mean?** A name longer than the maximum is shortened to the last whole word that fits (Mike Stepchinski LLC Texas Diesel Performance and Automotive Service LLC at 58 becomes Mike Stepchinski LLC Texas Diesel Performance and). Choose *At the exact length* for the Excel tool's behaviour (it cut with Left$, even in the middle of a word).
 
 **What does the Excel tool do that the app does not?** The app's *As the Excel tool* option removes the same 30 special characters, the same accents and the Suite / Unit / Floor / Building words. Differences, on purpose: PO Box is kept (the Excel tool removed the words and left the number); tabs, line breaks and non-breaking spaces become spaces instead of being glued or kept; upper-case accents (Ñ) are handled; German letters become the plain letter (Müller becomes Muller, not Mueller); the curly apostrophe (Gary's) is removed like the straight one; Bldg is removed (the Excel tool's pattern misspelt it).
+
+**How do I add columns to a field (for example four premium columns)?** Review > Columns > *Fields fed by more than one column*. Pick the field, pick the SOV columns, press *Add these columns to the field*. Premium, building, contents and BI values are added together; for text fields the first column with a value is used. The panel shows each field with its columns and, for numbers, the total, so you can check it against the SOV. It is saved to the account. A column can feed one field, so adding it moves it from the field it was on.
+
+**Affordable Homes: which raw columns are used?** Building = build1 + openlot1, contents = bpp1 + inlmar1, BI = businc1, premium = buildprem1 + bppprem1 + olotprem1 + bincprem1, stated TIV (a check) = section1, deductible = ded1 (the deductible column is ignored), and a % in wind1 is the windstorm and tornado deductible. This is the same as the 202606 workbook. If you saved Affordable Homes earlier, the Rules page offers these with one button.
 
 **What does the geocoder do?** It is optional - RMS geocodes addresses itself on import. It is untested against your RMS tenant; use *Test one address* first.
 
