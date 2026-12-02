@@ -42,9 +42,21 @@ import streamlit as st
 # Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
 # The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
 # ----------------------------------------------------------------------------------------------------------------------
-APP_VERSION = "2.7.1"
-APP_DATE = "2026-12-02"
+APP_VERSION = "2.8.0"
+APP_DATE = "2026-12-03"
 CHANGELOG = [
+    ("2.8.0", "2026-12-03", [
+        "Text cleaning (new group of assumptions, saved with the account), built from the Excel Cleansing Tool's AutoClean_AddressData. One rule per field - location name, street address, city, county, account / insured name - sets: "
+        "which characters stay (leave as is / remove commas / as the Excel tool / letters, numbers, spaces and hyphens / letters, numbers and spaces only), words to remove (Suite, Unit, Floor, Building, County ... any list), accents, "
+        "a maximum length (cut at a whole word, or at the exact length like the Excel tool's Left$) and case. Quick-add presets give the common ones in one click.",
+        "Policy numbers and location numbers are never touched. A name that is built from the policy number (location name = policy number, the VIN fallback policy + number, an account name that falls back to the policy number) keeps it exactly. "
+        "PO Box addresses are kept as they are and are still flagged by check Q15.",
+        "'Letters, numbers and spaces only' turns hyphens into spaces (Smith-Jones becomes Smith Jones), drops apostrophes and full stops (O'Brien becomes OBrien, Co. becomes Co) and writes & as 'and'. "
+        "A comma inside a number is deleted (1,200 Main St becomes 1200 Main St); any other comma becomes a space, so words never glue together. Line breaks, tabs and non-breaking spaces become single spaces.",
+        "What was changed is reported on Review, in the Data Assumptions sheet and in the Rules file: for each field how many values changed and which step changed them. A field with a text rule uses it instead of the 'Address text' / 'Suite / Unit / Floor' settings.",
+        "New checks: Q40 (info) names and addresses with characters other than letters, numbers and spaces, and Q41 account / insured name longer than 60 characters, both from the Excel tool's sanity rules, each with a one-click fix that saves the matching text rule.",
+        "Accounts, built-in accounts and Rules files made before 2.8.0 give exactly the same files as before (the new assumption defaults to no rules).",
+    ]),
     ("2.7.1", "2026-12-02", [
         "Dates: there were two date settings and the wrong-sounding one looked like the right one. 'Dates are day first' only changes how the app READS dates typed as text in the SOV; it never changed the files. "
         "The files are written in the format of 'Date format in the files', which stayed mm/dd/yyyy, so ticking the first one gave US dates. Now: the file setting is named clearly (dd/mm/yyyy (UK), mm/dd/yyyy (US), yyyy-mm-dd), "
@@ -294,7 +306,7 @@ DEFAULTS = {
     "loc_constants": {}, "acc_constants": {}, "lob_rule": {}, "acc_usertxt2_chars": 0, "acc_name_mode": "insured",
     "designcode_mode": "constant", "fill_down": [], "fix_territories": False,
     "cedant_name": "AmTrust", "cedant_id": "1", "blanket_limit": "1",
-    "ss_ff": False, "ss_scope": "all", "copies_designcode": "0", "skip_checks": [], "row_rules": [],
+    "ss_ff": False, "ss_scope": "all", "copies_designcode": "0", "skip_checks": [], "row_rules": [], "text_rules": [],
     "lob_perils": {}, "excl_tokens": [], "bldgs_min": 1, "loc_text_copy": {}, "occ_from_con": False, "unknown_year_offset": 0,
     "exp_default_days": 0, "eqslins_mode": "constant", "acc_usertxt1_lob": False, "combined_ded": "0", "cv_extras": False,
     "ded_suffix_table": {}, "value_zero_default": 0.0, "locname_star_fallback": False, "city_digit_blank": False, "loc_blank_cols": [], "loc_currency_blank": False,
@@ -360,6 +372,8 @@ SETTING_INFO = {
     "cv_extras": ("Extra cover columns", "Contents valuation method 3 on EQ / WS / TO / FL and the wind deductible currency, as in the Affordable files."), "ss_scope": ("Storm-surge copies for", "'all' policies, 'flood_policies' (flood cover) or 'wind_flood_policies' (wind and flood cover - as the SS engine)."),
     "skip_checks": ("Checks switched off", "Check ids that do not apply to this account."),
       "row_rules": ("Row rules", "Delete a row, or change a value, when a test is true - for example delete rows whose policy suffix does not start with PD, or set a negative premium to 0. Applied first, in the order listed."),
+      "text_rules": ("Text cleaning", "Clean names and addresses: which characters stay, words to remove, accents, a maximum length and case - one rule per field (location name, street, city, county, account name). "
+                     "Policy numbers and location numbers are never changed. A field with a rule uses it instead of the 'Address text' setting."),
     "export_format": ("File format", "'csv' (comma separated) or 'txt' (tab separated). The file extension always follows the format chosen on Export."), "export_layout": ("File layout", "'full', 'apd' or 'dol'."),
     "file_loc": ("LOC file name", "Tokens: {name} {period} {base} {ext}. The extension is set by the file format, so .txt / .csv in a pattern is replaced."), "file_acc": ("ACC file name", "Tokens: {name} {period} {base} {ext}. The extension is set by the file format."),
 }
@@ -370,6 +384,8 @@ def fmt_value(v):
         return "Yes" if v else "No"
     if isinstance(v, list) and v and all(isinstance(x, dict) and "test" in x for x in v):
         return " | ".join(describe_row_rule(x) for x in v)
+    if isinstance(v, list) and v and all(isinstance(x, dict) and "chars" in x for x in v):
+        return " | ".join(describe_text_rule(x) for x in v)
     if isinstance(v, (dict, list)):
         return json.dumps(v, ensure_ascii=False) if v else "-"
     return str(v)
@@ -495,6 +511,327 @@ def norm_currency(x: str) -> str:
     if s in _CCY:
         return _CCY[s]
     return s if re.fullmatch(r"[A-Z]{3}", s) else "?" + str(x).strip()
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Text cleaning: account-level rules for names and addresses.
+#   Built from the Excel Cleansing Tool (AutoClean_AddressData, TransliterateAll, SpecialChars, check_InsuredName_SC, check_Insured_Name).
+#   A rule = one row per field:  field | characters allowed | words removed | accents | maximum length | how to cut | case
+#   Fields: LOCNAME, STREETNAME, CITY, COUNTY, ACCNTNAME.  The policy number and the location number are NEVER touched.
+#   Steps always run in this order: accents > words > characters > spaces > length > case.
+#   No rule = the field is processed exactly as before, so accounts without rules, and Rules files made before this version, give the same files.
+# ----------------------------------------------------------------------------------------------------------------------
+TEXT_FIELDS = {"LOCNAME": "Location name", "STREETNAME": "Street address", "CITY": "City", "COUNTY": "County", "ACCNTNAME": "Account / insured name"}
+TEXT_RULE_FIELD_OF = {"LOCNAME": "Location Name description", "STREETNAME": "Street_Description", "CITY": "City_Description", "COUNTY": "County_Description", "ACCNTNAME": "ACCNTNAME"}
+EXCEL_SPECIAL = "~`!@#$%^*()+=|\\}]{[:;\"'<>,/?.&"               # the Excel tool's list (Mod_Constants.SpecialChars), character for character
+
+CHARS_CHOICES = {
+    "none": "Leave the characters as they are",
+    "commas": "Remove commas only",
+    "excel": "As the Excel tool: remove " + EXCEL_SPECIAL,
+    "alnum_hyphen": "Letters, numbers, spaces and hyphens only",
+    "alnum": "Letters, numbers and spaces only",
+}
+CASE_CHOICES = {"none": "Leave as it is", "upper": "UPPER CASE", "title": "Title Case"}
+CUT_CHOICES = {"word": "At the last whole word that fits", "char": "At the exact length"}
+UNIT_WORDS = "Suite, Unit, Floor, Building, Bldg, Blgd"            # the Excel tool's words (its pattern misspells Bldg as BLGD, so both spellings are covered)
+TEXT_STEPS = ("accents", "words", "chars", "spaces", "length", "case")
+TEXT_STEP_LABEL = {"accents": "accents removed", "words": "words removed", "chars": "characters removed", "spaces": "spaces tidied", "length": "cut to the maximum length", "case": "case changed"}
+_TX_FORCE_ACCENTS = {"excel", "alnum", "alnum_hyphen"}              # these modes need plain letters to work
+
+
+def default_text_rule(field: str) -> dict:
+    return {"field": field, "chars": "none", "words": "", "accents": False, "max_len": 0, "cut": "word", "case": "none"}
+
+
+def _tx_words_list(x) -> list:
+    items = x if isinstance(x, (list, tuple)) else re.split(r"[,;|\n]+", str(x or ""))
+    out, seen = [], set()
+    for w in items:
+        w = re.sub(r"\s+", " ", str(w).strip())
+        if w and w.lower() not in seen:
+            seen.add(w.lower())
+            out.append(w)
+    return out
+
+
+def normalize_text_rule(r) -> dict:
+    """The one shape every rule has, wherever it came from (editor table, Rules file, preset)."""
+    r = dict(r or {})
+    try:
+        ml = int(float(str(r.get("max_len") or 0).replace(",", "").strip() or 0))
+    except ValueError:
+        ml = -1
+    acc = r.get("accents")
+    if isinstance(acc, str):
+        acc = acc.strip().lower() in ("1", "true", "yes", "y")
+    return {"field": str(r.get("field") or "").strip().upper(), "chars": str(r.get("chars") or "none").strip(), "words": ", ".join(_tx_words_list(r.get("words"))),
+            "accents": bool(acc), "max_len": ml, "cut": str(r.get("cut") or "word").strip(), "case": str(r.get("case") or "none").strip()}
+
+
+def validate_text_rules(rules) -> list:
+    """Plain-English problems with a list of text rules ([] = fine)."""
+    out, seen = [], {}
+    for i, r0 in enumerate(rules or [], 1):
+        r = normalize_text_rule(r0)
+        who = f"Text rule {i} ({TEXT_FIELDS.get(r['field'], r['field'] or 'no field')})"
+        if r["field"] not in TEXT_FIELDS:
+            out.append(f"{who}: choose a field")
+            continue
+        if r["field"] in seen:
+            out.append(f"{who}: there is already a rule for {TEXT_FIELDS[r['field']]} (rule {seen[r['field']]}) - keep one rule per field")
+        seen.setdefault(r["field"], i)
+        if r["chars"] not in CHARS_CHOICES:
+            out.append(f"{who}: choose which characters are allowed")
+        if r["case"] not in CASE_CHOICES:
+            out.append(f"{who}: choose a case")
+        if r["cut"] not in CUT_CHOICES:
+            out.append(f"{who}: choose how to shorten a long text")
+        if r["max_len"] < 0:
+            out.append(f"{who}: the maximum length must be a whole number, or 0 for no limit")
+    return out
+
+
+def describe_text_rule(r) -> str:
+    r = normalize_text_rule(r)
+    bits = []
+    if r["accents"] or r["chars"] in _TX_FORCE_ACCENTS:
+        bits.append("accented letters become plain letters")
+    if r["words"]:
+        bits.append("the words " + r["words"] + " are removed")
+    bits.append({"none": "characters are left as they are", "commas": "commas are removed", "excel": "the Excel tool's special characters (" + EXCEL_SPECIAL + ") are removed",
+                 "alnum_hyphen": "only letters, numbers, spaces and hyphens are kept", "alnum": "only letters, numbers and spaces are kept"}.get(r["chars"], "characters are left as they are"))
+    bits.append("extra spaces are trimmed")
+    if r["max_len"] > 0:
+        bits.append(f"the text is cut to at most {r['max_len']} characters" + (" at a whole word" if r["cut"] == "word" else " at the exact length"))
+    if r["case"] != "none":
+        bits.append("written in " + CASE_CHOICES[r["case"]])
+    return f"{TEXT_FIELDS.get(r['field'], r['field'])}: " + "; ".join(bits) + "."
+
+
+_TX_TRANSLIT = {"ß": "ss", "æ": "ae", "Æ": "AE", "ø": "o", "Ø": "O", "œ": "oe", "Œ": "OE", "đ": "d", "Đ": "D", "ł": "l", "Ł": "L",
+                "þ": "th", "Þ": "TH", "ð": "d", "Ð": "D", "ı": "i", "ñ": "n", "Ñ": "N"}                   # letters; accents themselves come off through NFKD
+_TX_SMART = str.maketrans({"–": "-", "—": "-", "’": "'", "‘": "'", "“": '"', "”": '"'})                    # smart punctuation -> plain, before characters are removed
+_TX_EXCEL_TABLE = {ord(c): None for c in EXCEL_SPECIAL}
+_TX_DROP = re.compile(r"['`.]")                                      # apostrophes and full stops vanish: O'Brien -> OBrien, St. -> St
+_TX_NOT_ALNUM = re.compile(r"[^A-Za-z0-9 ]")
+_TX_NOT_ALNUM_HYPHEN = re.compile(r"[^A-Za-z0-9 \-]")
+_TX_ZERO_WIDTH = re.compile(r"[\u200b-\u200d\u2060\ufeff]")           # invisible characters: removed, not turned into a space
+_TX_SPACEY = re.compile(r"[\x00-\x20\x7f-\x9f\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+")   # tabs, line breaks, other control characters and odd spaces -> one space
+_TX_DIGIT_COMMA = re.compile(r"(?<=\d),(?=\d)")                      # 1,200 Main St: the comma of a number is just deleted
+_TX_KEEP_UPPER = {"LLC", "INC", "LP", "LLP", "PLLC", "PC", "PO", "US", "USA", "NE", "NW", "SE", "SW", "II", "III", "IV", "DBA", "NA", "RV", "ATV", "BMW", "KIA", "GMC", "AAA"}
+_TX_TOKEN = re.compile(r"[A-Za-z0-9']+")
+_TX_ORDINAL = re.compile(r"(\d+)(ST|ND|RD|TH)$")
+
+
+def tx_strip_accents(s: str) -> str:
+    """Accented / special letters -> plain letters (Ñ -> N, é -> e, ß -> ss). Punctuation is not touched here."""
+    s = "".join(_TX_TRANSLIT.get(c, c) for c in s)
+    s = unicodedata.normalize("NFKD", s)
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+
+def _tx_tidy(x: str) -> str:
+    """Trim, and collapse every run of spaces, tabs, line breaks and odd space characters into one space (a line break becomes a space instead of gluing two words)."""
+    return re.sub(r" {2,}", " ", _TX_SPACEY.sub(" ", _TX_ZERO_WIDTH.sub("", x)).strip())
+
+
+def text_words_regex(words):
+    """Whole-word, case-insensitive regular expression for a list / text of words and phrases. 'PO Box' also finds P.O. Box and P O BOX."""
+    parts = []
+    for w in _tx_words_list(words):
+        if re.sub(r"[^a-z]", "", w.lower()) == "pobox":
+            parts.append(r"P\s*\.?\s*O\s*\.?\s*BOX")
+        else:
+            parts.append(r"\s+".join(re.escape(t) for t in w.split()))
+    return re.compile(r"\b(?:" + "|".join(parts) + r")\b", re.I) if parts else None
+
+
+def _tx_title(s: str) -> str:
+    def fn(m):
+        t = m.group(0)
+        u = t.upper()
+        if u in _TX_KEEP_UPPER:
+            return u
+        o = _TX_ORDINAL.match(u)
+        if o:
+            return o.group(1) + o.group(2).lower()
+        if t[0].isdigit():
+            return u
+        return t.capitalize()
+    return _TX_TOKEN.sub(fn, s.lower())
+
+
+class TextRule:
+    """A rule ready to run. Build once, apply to every distinct value."""
+    __slots__ = ("rule", "accents", "wrx", "chars", "max_len", "cut", "case")
+
+    def __init__(self, rule):
+        self.rule = normalize_text_rule(rule)
+        r = self.rule
+        self.accents = bool(r["accents"] or r["chars"] in _TX_FORCE_ACCENTS)
+        self.wrx = text_words_regex(r["words"])
+        self.chars, self.max_len, self.cut, self.case = r["chars"], r["max_len"], r["cut"], r["case"]
+
+    def run(self, s: str):
+        """-> (cleaned text, tuple of the step names that changed it)"""
+        hit = []
+        t = s
+        if self.accents:
+            n = tx_strip_accents(t)
+            if n != t:
+                hit.append("accents")
+            t = n
+        if self.wrx is not None:
+            n = self.wrx.sub(" ", t)
+            if n != t:
+                hit.append("words")
+            t = n
+        if self.chars != "none":
+            before = t
+            if self.chars == "commas":
+                n = _TX_DIGIT_COMMA.sub("", t).replace(",", " ")
+            else:
+                t2 = t.translate(_TX_SMART)
+                if self.chars == "excel":
+                    n = t2.translate(_TX_EXCEL_TABLE)
+                else:
+                    n = _TX_DROP.sub("", _TX_DIGIT_COMMA.sub("", t2)).replace("&", " and ")
+                    n = (_TX_NOT_ALNUM_HYPHEN if self.chars == "alnum_hyphen" else _TX_NOT_ALNUM).sub(" ", _TX_ZERO_WIDTH.sub("", n))
+            if n != before:
+                hit.append("chars")
+            t = n
+        if _tx_tidy(s) != s:                                         # the spaces step is reported only when the ORIGINAL text needed tidying
+            hit.append("spaces")
+        t = _tx_tidy(t)
+        if self.max_len > 0 and len(t) > self.max_len:
+            head = t[:self.max_len]
+            if self.cut == "word" and t[self.max_len] != " " and " " in head:
+                head = head[:head.rfind(" ")]                        # back to the last whole word that fits (one very long word is cut hard)
+            t = head.rstrip()
+            hit.append("length")
+        n = t.upper() if self.case == "upper" else (_tx_title(t) if self.case == "title" else t)
+        if n != t:
+            hit.append("case")
+        return n, tuple(hit)
+
+
+def clean_text_value(s, rule) -> str:
+    """One value through one rule (blank stays blank)."""
+    if s is None or (isinstance(s, float) and s != s):
+        return ""
+    return TextRule(rule).run(str(s))[0]
+
+
+def clean_text_series(s: pd.Series, rule) -> tuple:
+    """-> (cleaned series, report dict). Each distinct value is cleaned once, so 160,000 rows cost about the same as 20,000."""
+    c = TextRule(rule)
+    s = s.fillna("").astype(str)
+    uniq = s.unique()
+    res = {u: c.run(u) if u != "" else ("", ()) for u in uniq}
+    out = s.map({u: v[0] for u, v in res.items()})
+    counts = s.value_counts()
+    by_step = {k: 0 for k in TEXT_STEPS}
+    changed, examples = 0, []
+    for u in uniq:
+        if u == "":
+            continue
+        new, hit = res[u]
+        if new != u:
+            n = int(counts[u])
+            changed += n
+            for h in hit:
+                by_step[h] += n
+            if len(examples) < 8:
+                examples.append([u, new])
+    rep = {"field": c.rule["field"], "rows": int((s != "").sum()), "changed": int(changed), "by_step": {k: v for k, v in by_step.items() if v}, "examples": examples,
+           "emptied": int(((s != "") & (out == "")).sum())}
+    return out, rep
+
+
+def text_report_sentence(rep: dict) -> str:
+    """'City: 3 of 152 values changed (2 characters removed, 1 spaces tidied)'"""
+    f = TEXT_FIELDS.get(rep["field"], rep["field"])
+    if not rep["changed"]:
+        return f"{f}: no value needed changing ({rep['rows']:,} checked)."
+    bits = ", ".join(f"{n:,} {TEXT_STEP_LABEL[k]}" for k, n in rep["by_step"].items())
+    return f"{f}: {rep['changed']:,} of {rep['rows']:,} values changed ({bits})."
+
+
+# Quick-add presets: each says what to set on the listed fields. Adding one changes only those settings and leaves the rest of the rule alone.
+TEXT_PRESETS = {
+    "Letters, numbers and spaces only (names and addresses)": {f: {"chars": "alnum", "accents": True} for f in TEXT_FIELDS},
+    "Remove commas (names and addresses)": {f: {"chars": "commas"} for f in TEXT_FIELDS},
+    "As the Excel tool's address clean, keeping PO Box (location name, street, city, county)": {f: {"chars": "excel", "accents": True, "words": UNIT_WORDS} for f in ("LOCNAME", "STREETNAME", "CITY", "COUNTY")},
+    "Remove Suite / Unit / Floor / Building from the street": {"STREETNAME": {"words": UNIT_WORDS}},
+    "Remove the word County from county names": {"COUNTY": {"words": "County"}},
+    "Location name at most 100 characters": {"LOCNAME": {"max_len": 100}},
+    "Insured / account name at most 60 characters": {"ACCNTNAME": {"max_len": 60}},
+}
+
+
+def add_text_preset(rules, name: str) -> list:
+    """Rules after adding a preset. Existing settings on the same field are kept unless the preset sets them; word lists are added together."""
+    by, order = {}, []
+    for r0 in rules or []:
+        r = normalize_text_rule(r0)
+        by[r["field"]] = r
+        order.append(r["field"])
+    for field, patch in TEXT_PRESETS[name].items():
+        r = dict(by.get(field) or default_text_rule(field))
+        for k, v in patch.items():
+            if k == "words":
+                r["words"] = ", ".join(_tx_words_list(_tx_words_list(r["words"]) + _tx_words_list(v)))
+            else:
+                r[k] = v
+        if field not in by:
+            order.append(field)
+        by[field] = normalize_text_rule(r)
+    return [by[f] for f in order]
+
+
+def _text_rule_diff(a, b) -> list:
+    na, nb = [normalize_text_rule(x) for x in (a or [])], [normalize_text_rule(x) for x in (b or [])]
+    return [f"Text rule added: {describe_text_rule(x)}" for x in nb if x not in na] + [f"Text rule removed: {describe_text_rule(x)}" for x in na if x not in nb]
+
+
+_TEXT_RULE_COLS = ["Field", "Characters", "Remove words", "Accents", "Max chars", "Cut at", "Case"]
+_TX_FIELD_TO_KEY = {v: k for k, v in TEXT_FIELDS.items()}
+_TX_CHARS_TO_KEY = {v: k for k, v in CHARS_CHOICES.items()}
+_TX_CASE_TO_KEY = {v: k for k, v in CASE_CHOICES.items()}
+_TX_CUT_TO_KEY = {v: k for k, v in CUT_CHOICES.items()}
+
+
+def text_rules_to_df(rules) -> "pd.DataFrame":
+    rows = []
+    for r0 in rules or []:
+        r = normalize_text_rule(r0)
+        rows.append({"Field": TEXT_FIELDS.get(r["field"], ""), "Characters": CHARS_CHOICES.get(r["chars"], ""), "Remove words": r["words"], "Accents": bool(r["accents"]),
+                     "Max chars": int(max(r["max_len"], 0)), "Cut at": CUT_CHOICES.get(r["cut"], ""), "Case": CASE_CHOICES.get(r["case"], "")})
+    return pd.DataFrame(rows, columns=_TEXT_RULE_COLS)
+
+
+def text_rules_from_df(df) -> list:
+    out = []
+    for _, r in df.iterrows():
+        cell = lambda k: "" if (k not in r.index or pd.isna(r[k])) else str(r[k]).strip()
+        if not any(cell(k) for k in ("Field", "Characters", "Remove words", "Max chars")):
+            continue
+        ml = cell("Max chars")
+        out.append(normalize_text_rule({"field": _TX_FIELD_TO_KEY.get(cell("Field"), ""), "chars": _TX_CHARS_TO_KEY.get(cell("Characters"), "none"), "words": cell("Remove words"),
+                                        "accents": (r["Accents"] if "Accents" in r.index and not pd.isna(r["Accents"]) else False), "max_len": ml if ml not in ("", "nan") else 0,
+                                        "cut": _TX_CUT_TO_KEY.get(cell("Cut at"), "word"), "case": _TX_CASE_TO_KEY.get(cell("Case"), "none")}))
+    return out
+
+
+def not_alnum_space_mask(s: pd.Series) -> pd.Series:
+    """True where the text holds a character other than a letter, number or space (the Excel tool's check_InsuredName_SC: Like "*[!A-Za-z0-9 ]*")."""
+    return s.fillna("").astype(str).str.contains(r"[^A-Za-z0-9 ]", regex=True)
+
+
+def too_long_mask(s: pd.Series, limit: int) -> pd.Series:
+    """True where the text is longer than limit (the Excel tool's check_Insured_Name: Len > 60)."""
+    return s.fillna("").astype(str).str.len() > int(limit)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -821,10 +1158,11 @@ HISTORY_MAX = 500
 
 
 NEW_KEYS_270 = ("row_rules",)
+NEW_KEYS_280 = ("text_rules",)
 
 
 class Library:
-    VERSION = 5
+    VERSION = 6
     FUZZY_HEADER = 0.9
 
     def __init__(self, folder: str | None = None):
@@ -933,13 +1271,14 @@ class Library:
                                                          "An upgrade rule in 2.4 / 2.5 had changed it every time the app started. Change it back on the Rules page if you chose it on purpose.", "summary": []})
         for p_ in d.get("profiles", {}).values():          # v2.6: every saved account knows which content is its current version, and stores every assumption explicitly
             Library.ensure_frozen(p_)
-        if d.get("v", 1) < 5:                              # v2.7 added assumptions: a saved account with no unsaved changes must not look changed because of them
+        if d.get("v", 1) < 6:                              # v2.7 / v2.8 added assumptions: a saved account with no unsaved changes must not look changed because of them
+            new_keys = (NEW_KEYS_270 + NEW_KEYS_280) if d.get("v", 1) < 5 else NEW_KEYS_280
             for p_ in d.get("profiles", {}).values():
                 if p_.get("frozen_hash") is None:
                     continue
                 c_ = rules_content(p_)
                 old_c = copy.deepcopy(c_)
-                for k_ in NEW_KEYS_270:
+                for k_ in new_keys:
                     old_c["settings"].pop(k_, None)
                 if rules_hash(old_c) == p_["frozen_hash"]:
                     p_["frozen_hash"] = rules_hash(c_)
@@ -2203,7 +2542,7 @@ def apply_row_rules(raw: pd.DataFrame, mapping: dict, rules):
 # ----------------------------------------------------------------------------------------------------------------------
 # The checks: one catalog feeds the QC, the Fix panel and the Instructions page, so they cannot drift apart.
 #   fields  = what the user can edit for the affected rows (EDIT_FIELDS keys)
-#   actions = one-click fixes   kinds: setting | exclude | set_field | expiry_plus_1y | fill_down | default_code | premium_once | add_rule | goto
+#   actions = one-click fixes   kinds: setting | exclude | set_field | expiry_plus_1y | fill_down | default_code | premium_once | add_rule | text_preset | goto
 # ----------------------------------------------------------------------------------------------------------------------
 EDIT_FIELDS = {   # key -> (label, working-table column, kind)
     "ACCNTNUM": ("Policy", "ACCNTNUM", "text"), "LOCNUM": ("Loc no.", "LOCNUM", "text"),
@@ -2301,6 +2640,14 @@ CHECKS = {
     "Q39": ("Critical", "At least one row is left", "Every row of the SOV was removed - by a row rule, by 'Exclude Excel rows', by a totals / duplicate / no-address clean-up, or because the header row is wrong. There is nothing to export.",
             "Check the row rules and the 'Exclude Excel rows' list on Review, and the header row on Upload. A row rule that matches every row (for example 'Remove non-PD policies' on a SOV with no PD suffix) is the usual cause.", [],
             [{"kind": "goto", "label": "Go to Review", "page": "Review"}]),
+    "Q40": ("Info", "Names and addresses: letters, numbers and spaces only",
+            "A location name, street, city, county or account name holds a character other than a letter, number or space (a comma, hyphen, &, apostrophe, accent ...). The Excel tool failed these; RMS takes them, "
+            "but they are the usual cause of mismatches between systems.",
+            "Apply a text rule: 'Letters, numbers and spaces only' cleans all five fields in one click. Policy numbers are never changed.", [],
+            [{"kind": "text_preset", "label": "Apply 'Letters, numbers and spaces only' to names and addresses (saved as text rules)", "preset": "Letters, numbers and spaces only (names and addresses)"}]),
+    "Q41": ("Warning", "Account / insured name 60 characters or fewer", "The account (insured) name is longer than 60 characters. The Excel tool failed these; RMS can reject or cut them.",
+            "Cut the name to 60 characters at a whole word. It is saved as a text rule with the account.", [],
+            [{"kind": "text_preset", "label": "Cut the account name to 60 characters at a whole word (saved as a text rule)", "preset": "Insured / account name at most 60 characters"}]),
     "Q35": ("Warning", "Top 10 locations by TIV are complete", "The ten biggest locations drive the loss. They should have construction, occupancy, year, stories, floor area and coordinates.",
             "Fill in what is missing for these ten.", ["BLDGCLASS", "OCCTYPE", "Yearbuilt description", "No of stories description", "FloorArea_Description", "Lat", "Long"], []),
 }
@@ -2495,7 +2842,7 @@ def _empty_build(raw, raw_src, mapping_src, S, project, lib, ov, removed, n_raw,
     tables = {k: pd.DataFrame(columns=["desc", "code", "src", "locs", "tiv", "conf", "label", "nd"]) for k in ("con", "occ")}
     tables["sec_unmapped"] = pd.DataFrame(columns=["modifier", "desc", "locs"])
     recon = {"SOV rows": n_sov, "Cleansed rows": 0, "Row difference": n_sov, "SOV TIV (mapped value columns)": sov_tiv, "Cleansed TIV": 0.0, "TIV difference": -sov_tiv, "Prorated TIV": 0.0,
-             "Prorated %": 0.0, "Blanket TIV": 0.0, "Reasons": " ".join(reasons), "Reason items": items, "Row rules": rule_res, "Policies": 0, "Currency": S["currency"], "Building": 0.0, "Contents": 0.0, "BI": 0.0,
+             "Prorated %": 0.0, "Blanket TIV": 0.0, "Reasons": " ".join(reasons), "Reason items": items, "Row rules": rule_res, "Text cleaning": [], "Policies": 0, "Currency": S["currency"], "Building": 0.0, "Contents": 0.0, "BI": 0.0,
              "Limits/deductibles from SOV": False, "Removed rows": removed}
     control = {"raw_rows": int(n_raw), "totals_rows": int(tot_mask.sum()), "sov_rows": int(n_sov), "sov_policies": 0, "sov_tiv": sov_tiv, "sov_premium": float(prem0[~tot_mask].sum()),
                "cleansed_policies": 0, "cleansed_premium": 0.0, "no_policy_rows": 0}
@@ -2581,6 +2928,22 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     def g(k):
         return W[k] if k in W and isinstance(W[k], pd.Series) else blank
 
+    tx_rules, tx_reps = {}, {}
+    for r_ in S.get("text_rules") or []:                      # text cleaning rules: a rule that cannot work is skipped; the first rule of a field wins
+        r_ = normalize_text_rule(r_)
+        if not validate_text_rules([r_]) and r_["field"] not in tx_rules:
+            tx_rules[r_["field"]] = r_
+
+    def txc(field, ser):
+        """The SOV text of a field through the account's text rule (unchanged when there is no rule). The policy number and the location number never come through here."""
+        r_ = tx_rules.get(field)
+        if r_ is None:
+            return ser
+        out_, rep_ = clean_text_series(ser, r_)
+        if field not in tx_reps or rep_["rows"] > tx_reps[field]["rows"]:
+            tx_reps[field] = rep_
+        return out_
+    star_mask = pd.Series(False, index=R.index)
     # ---- 1. identifiers -----------------------------------------------------------------------------------------------
     acc = _acc_series(R, W, project)
     acc_missing = (acc == "") if "ACCNTNUM" in W else pd.Series(False, index=R.index)
@@ -2599,10 +2962,12 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     dup_loc = pd.DataFrame({"a": acc, "l": locnum}).duplicated(keep=False)
     locname_raw = g("Location Name description")
     light = S.get("address_clean") == "light"
-    lnm = uniq_map(locname_raw, (lambda x: x.strip()) if light else clean_text)
+    lnm = txc("LOCNAME", locname_raw) if "LOCNAME" in tx_rules else uniq_map(locname_raw, (lambda x: x.strip()) if light else clean_text)
     mode = S.get("locname_mode", "sov")
+    loc_txt = lnm if mode in ("sov", "prefix") else blank                      # the SOV text that ends up in the location name (for the text checks)
     if mode == "insured":
-        ins = uniq_map(g("ACCNTNAME"), lambda x: _WS.sub(" ", strip_accents(x)).strip())
+        ins = txc("LOCNAME", g("ACCNTNAME")) if "LOCNAME" in tx_rules else uniq_map(g("ACCNTNAME"), lambda x: _WS.sub(" ", strip_accents(x)).strip())
+        loc_txt = ins
         locname = ins.where(ins != "", locnum)
     elif mode == "policy":
         locname = acc.copy()
@@ -2614,8 +2979,17 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         locname = lnm.where(lnm != "", locnum)
     if S.get("locname_star_fallback"):
         star = locname_raw.str.contains("*", regex=False)
+        star_mask = star
         locname = locname.where(~star, acc + locnum)
     locname = locname.str[:LOCNAME_MAX]
+    if "LOCNAME" in tx_rules and tx_rules["LOCNAME"]["max_len"] > 0:         # the maximum length applies to the finished location name (number_name, ...), not only to the SOV text
+        locname = clean_text_series(locname, {"field": "LOCNAME", "max_len": tx_rules["LOCNAME"]["max_len"], "cut": tx_rules["LOCNAME"]["cut"]})[0]
+    if S.get("acc_name_mode") == "first_locname":                               # the ACC account name: the first location's name, or the SOV's insured name
+        acc_name_src = locname
+        if "ACCNTNAME" in tx_rules:                                              # a name built from the policy number (the VIN fallback) keeps it
+            acc_name_src = txc("ACCNTNAME", locname).where(~star_mask, locname)
+    else:
+        acc_name_src = txc("ACCNTNAME", g("ACCNTNAME")) if "ACCNTNAME" in tx_rules else g("ACCNTNAME")
 
     # ---- 2. dates ----------------------------------------------------------------------------------------------------
     inc, inc_bad = date_series(g("Incep_Description"), S["dayfirst"])
@@ -2682,13 +3056,14 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         if light:                                   # keep the text exactly as in the SOV (only control characters go)
             return "".join(ch for ch in x if ch.isprintable()).strip()
         return clean_text(x, strip_units)
-    street = uniq_map(g("Street_Description"), lambda x: ctext(x, S["strip_unit_words"]))
+    street = txc("STREETNAME", g("Street_Description")) if "STREETNAME" in tx_rules else uniq_map(g("Street_Description"), lambda x: ctext(x, S["strip_unit_words"]))
     street_raw = g("Street_Description")
     pobox = street_raw.map(lambda x: bool(_PO_BOX.search(x))) if n else pd.Series(dtype=bool)
-    city = uniq_map(g("City_Description"), ctext)
+    city = txc("CITY", g("City_Description")) if "CITY" in tx_rules else uniq_map(g("City_Description"), ctext)
     if S.get("city_digit_blank"):
         city = city.where(~city.str[:1].str.isdigit(), "")
-    county = uniq_map(g("County_Description"), lambda x: re.sub(r"\s+County$", "", ctext(x), flags=re.I))
+    county = (uniq_map(txc("COUNTY", g("County_Description")), lambda x: re.sub(r"\s+County$", "", x, flags=re.I)) if "COUNTY" in tx_rules
+              else uniq_map(g("County_Description"), lambda x: re.sub(r"\s+County$", "", ctext(x), flags=re.I)))
     zip_in = g("Postalcode_Original")
     zraw = uniq_map(zip_in, lambda x: clean_text(x).upper())
 
@@ -3099,6 +3474,11 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     add("Q37", (pol_tiv > 0) & (pol_prem > pol_tiv))
     add("Q38", cur_unres)
     add("Q39", None, count=0)
+    chars_bad = (not_alnum_space_mask(loc_txt) | not_alnum_space_mask(street) | not_alnum_space_mask(city) | not_alnum_space_mask(county)
+                 | not_alnum_space_mask(acc_name_src.where(~star_mask, "")) if S.get("acc_name_mode") != "policy" else
+                 not_alnum_space_mask(loc_txt) | not_alnum_space_mask(street) | not_alnum_space_mask(city) | not_alnum_space_mask(county))
+    add("Q40", chars_bad, flag=False)
+    add("Q41", too_long_mask(acc_name_src, 60) if S.get("acc_name_mode") != "policy" else None)
     qc = pd.DataFrame(qc_rows)
     work["Issues"] = flags.str.strip().values
 
@@ -3108,7 +3488,7 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         lob_s = pd.Series(np.where(W[lr["field"]].isin([str(v) for v in lr.get("values", [])]), lr.get("yes", ""), lr.get("no", "")), index=R.index)
     else:
         lob_s = g("LOB")
-    acc_name_src = locname if S.get("acc_name_mode") == "first_locname" else g("ACCNTNAME")
+    # (the account name source is worked out with the location name, above)
     acc_df, pol = build_acc(acc, inc, exp, acc_name_src, lob_s, prem, covered, S, project, cur, cur_s)
 
     # ---- 13. reconciliation -----------------------------------------------------------------------------------------
@@ -3165,6 +3545,7 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         "SOV TIV (mapped value columns)": sov_tiv, "Cleansed TIV": tiv_total, "TIV difference": tiv_total - sov_tiv,
         "Prorated TIV": float(sum(dropped_vals.values())), "Prorated %": (float(sum(dropped_vals.values())) / tiv_total * 100) if tiv_total else 0.0,
         "Blanket TIV": blanket_added, "Reasons": " ".join(reasons) or "No rows removed.", "Reason items": reason_items, "Row rules": rule_res,
+          "Text cleaning": [tx_reps[f] for f in TEXT_FIELDS if f in tx_reps and tx_reps[f]["rows"] > 0],
         "Policies": int(acc.nunique()), "Currency": cur, "Building": float(b.sum()), "Contents": float(c.sum()), "BI": float(bi.sum()),
         "Limits/deductibles from SOV": bool(("Deductible" in W and S["ded_mode"] == "column") or ("Limit" in W)), "Removed rows": removed,
     }
@@ -3913,6 +4294,7 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
           ("Duplicated locations (same policy and location number)", int(dup_loc_rows), "int"),
           ("Rows deleted by you (Excel rows)", _rows_text(rm["user"]), ""), ("Totals rows left out automatically (Excel rows)", _rows_text(rm["totals"]), ""),
           ("Duplicate rows removed (Excel rows)", _rows_text(rm["dups"]), ""), ("Rows deleted by row rules (Excel rows)", _rows_text(rm.get("rules", [])), ""), ("Non-modellable rows removed and prorated (Excel rows)", _rows_text(rm["nonmod"]), ""),
+          ("Text cleaning applied", "; ".join(text_report_sentence(x) for x in r.get("Text cleaning", [])) or "None", ""),
           ("Manual corrections made in the app", len(res["edit_log"]), "int"), ("Warnings accepted", acc_txt, ""), ("Checks switched off for this account", off_txt, ""),
           ("Limits or deductibles used from the SOV", "Yes" if r["Limits/deductibles from SOV"] else "No", ""),
           ("Fixed value per location", f"{float(S['fixed_value']):,.0f}" if S["value_mode"] == "fixed" else "No - values from the SOV", ""),
@@ -3995,6 +4377,7 @@ RULE_GROUPS = [
     ("terms", "Deductibles & limits", "Where the site deductible and site limit come from."),
     ("build", "Construction, occupancy & year", "Codes for construction and occupancy, and how the year built is written."),
     ("addr", "Address & country", "How addresses, ZIP codes and countries are written."),
+    ("text", "Text cleaning", "Clean names and addresses: which characters stay, words to remove, accents, a maximum length and case. One rule per field. Policy numbers and location numbers are never changed."),
     ("dates", "Dates", "How dates are read and written."),
     ("cols", "LOC columns: fixed, blank and copied", "Columns that carry a fixed value, are left blank, or copy text from the SOV."),
     ("out", "Files & SS / FF copies", "File format, layout, names, and the storm-surge / fire-following copies."),
@@ -4008,6 +4391,7 @@ _KEYS_BY_GROUP = {
     "terms": "ded_mode ded_fixed ded_suffix_table sitelim_mode",
     "build": "use_default_codes default_con default_occ unknown_con unknown_occ occ_from_con bldgs_min year_format unknown_year unknown_year_offset year_cap",
     "addr": "address_clean strip_unit_words zip5 country_default city_digit_blank fix_territories",
+    "text": "text_rules",
     "dates": "dayfirst date_out exp_default_days",
     "cols": "loc_constants loc_text_copy loc_blank_cols loc_currency_blank omit_cv23 combined_ded cv_extras eqslins_mode designcode_mode copies_designcode copies_sitelim_zero",
     "out": "export_format export_layout file_loc file_acc ss_ff ss_scope",
@@ -4036,7 +4420,7 @@ _INT = "year_cap bi_months bldgs_min userid1_max acc_usertxt2_chars policynum_ch
 _FLOAT = "ded_fixed fixed_value value_zero_default".split()
 _TEXT = "currency country_default unknown_year default_con default_occ unknown_con unknown_occ locnum_prefix cedant_name cedant_id blanket_limit combined_ded copies_designcode file_loc file_acc".split()
 _SPECIAL = {"loc_constants": "kv", "acc_constants": "kv", "loc_text_copy": "kv", "ded_suffix_table": "kvnum", "excl_tokens": "list", "lob_perils": "lobperils",
-            "userid1_parts": "parts", "lob_rule": "lobrule", "skip_checks": "checks", "loc_blank_cols": "locmulti", "fill_down": "fieldmulti", "row_rules": "rowrules"}
+            "userid1_parts": "parts", "lob_rule": "lobrule", "skip_checks": "checks", "loc_blank_cols": "locmulti", "fill_down": "fieldmulti", "row_rules": "rowrules", "text_rules": "textrules"}
 REG = {}
 for _g, _keys in GROUP_KEYS.items():
     for _k in _keys:
@@ -4096,6 +4480,9 @@ def content_diff(old: dict, new: dict) -> list:
         a, b = os_.get(k, DEFAULTS[k]), ns.get(k, DEFAULTS[k])
         if k == "row_rules":
             out += _row_rule_diff(a, b)
+            continue
+        if k == "text_rules":
+            out += _text_rule_diff(a, b)
             continue
         if a != b:
             out.append(f"{SETTING_INFO.get(k, (k,))[0]}: {fmt_value(a)} -> {fmt_value(b)}")
@@ -4196,6 +4583,10 @@ def describe_rules(S: dict, cols: dict | None = None) -> list:
     add("Building", ("A blank number of buildings stays 0." if int(S["bldgs_min"]) == 0 else "A blank or 0 number of buildings becomes 1."))
     add("Address", ("Street, city and county are kept exactly as in the SOV." if S["address_clean"] == "light" else "Street, city and county are cleaned (accents and punctuation removed" + (", Suite / Unit / Floor words removed" if S["strip_unit_words"] else "") + ").") + (" US ZIP codes are cut to 5 digits (77521-2291 becomes 77521)." if S["zip5"] else " ZIP codes are kept exactly as in the SOV."))
     add("Address", f"A blank country becomes {S['country_default']}." + (" Puerto Rico and the US Virgin Islands get their own country code." if S["fix_territories"] else "") + (" A city that starts with a number is left blank." if S["city_digit_blank"] else ""))
+    for r_ in S.get("text_rules") or []:
+        add("Text cleaning", describe_text_rule(r_))
+    if S.get("text_rules"):
+        add("Text cleaning", "Policy numbers and location numbers are never changed. A field with a text rule uses it instead of the 'Address text' setting. PO Box addresses are kept and flagged (check Q15).")
     add("Dates", "Dates typed as text in the SOV are read " + ("day first (dd/mm/yyyy)" if S["dayfirst"] else "month first (mm/dd/yyyy)") + " (real Excel dates are never ambiguous); every date in the files is written as " + f"{_CHOICES['date_out'].get(S['date_out'], S['date_out'])}." + (f" A blank expiry is inception + {S['exp_default_days']} days." if S["exp_default_days"] else ""))
     if S["loc_constants"]:
         add("LOC columns", "Fixed LOC columns (used where the SOV is blank): " + ", ".join(f"{k} = {v}" for k, v in S["loc_constants"].items()) + ".")
@@ -4247,7 +4638,8 @@ def build_snapshot(S: dict, mapping: dict, map_src: dict, samples: dict, res: di
         "columns": cols,
         "assumptions": {k: copy.deepcopy(S[k]) for k in PROFILE_KEYS},
         "codes": codes,
-        "run": {**{k: S[k] for k in PER_ACCOUNT_KEYS}, "corrections": corr, "accepted_warnings": dict(ack or {}), "row_rules_applied": res.get("recon", {}).get("Row rules", [])},
+        "run": {**{k: S[k] for k in PER_ACCOUNT_KEYS}, "corrections": corr, "accepted_warnings": dict(ack or {}), "row_rules_applied": res.get("recon", {}).get("Row rules", []),
+                  "text_cleaning_applied": res.get("recon", {}).get("Text cleaning", [])},
         "description": describe_rules(S, _cols_by_field(cols)),
     }
     if outputs:
@@ -5338,6 +5730,16 @@ def render_assumption(ctx, target, k, S, frozen, src_cols):
             "Then": st.column_config.SelectboxColumn("Then", options=list(ROW_RULE_ACTIONS.values()), required=True, width="medium"),
             "Set to": st.column_config.TextColumn("Set to", help="Only for 'Set the field to'. Leave empty to clear the value.")})
         return row_rules_from_df(ed)
+    if kind == "textrules":
+        ed = st.data_editor(text_rules_to_df(v), num_rows="dynamic", hide_index=True, key=key, **STRETCH, column_config={
+            "Field": st.column_config.SelectboxColumn("Field", options=list(TEXT_FIELDS.values()), required=True, width="medium"),
+            "Characters": st.column_config.SelectboxColumn("Characters", options=list(CHARS_CHOICES.values()), required=True, width="medium"),
+            "Remove words": st.column_config.TextColumn("Remove words", width="medium", help="Whole words or phrases, comma separated, any case - for example Suite, Unit, Floor, Building, Bldg or County."),
+            "Accents": st.column_config.CheckboxColumn("Accents", width="small", help="Accented letters become plain letters (always on for the letters / numbers and Excel-tool choices)."),
+            "Max chars": st.column_config.NumberColumn("Max chars", min_value=0, step=1, format="%d", width="small", help="0 = no limit. Applied after everything else."),
+            "Cut at": st.column_config.SelectboxColumn("Cut at", options=list(CUT_CHOICES.values()), required=True, width="medium"),
+            "Case": st.column_config.SelectboxColumn("Case", options=list(CASE_CHOICES.values()), required=True, width="small")})
+        return text_rules_from_df(ed)
     raise ValueError(k)
 
 
@@ -5411,6 +5813,24 @@ def assumptions_panel(ctx="rv", account=None):
             st.caption(gdesc + (f"  ·  {n_ch} changed since the last version" if n_ch else ""))
             if gid == "dates":
                 date_panel(S, target, saved, on_session, ctx)
+            if gid == "text":
+                tc1, tc2 = st.columns([4, 1.4], vertical_alignment="bottom")
+                tpick = tc1.selectbox("Add a common cleaning rule", list(TEXT_PRESETS), key=f"tpreset_{ctx}_{target}")
+                if tc2.button("Add this rule", key=f"tpreset_go_{ctx}_{target}", **STRETCH):
+                    ss[f"opengrp_{ctx}"] = "text"
+                    before = [normalize_text_rule(x) for x in (S.get("text_rules") or [])]
+                    after = add_text_preset(before, tpick)
+                    if after == before:
+                        flash("That rule is already in the list.", "warn")
+                    else:
+                        if on_session:
+                            ss.S["text_rules"] = after
+                        else:
+                            lib.working_update(target, settings={**S, "text_rules": after})
+                        ss.profile_ver += 1
+                        flash(f"Added '{tpick}'" + (f" and saved it to {target}." if saved else " - this SOV has no account yet, so it applies to this session only."))
+                    st.rerun()
+                st.markdown('<p class="note">One rule per field. The policy number and the location number are never changed; PO Box addresses are kept (and flagged by check Q15).</p>', unsafe_allow_html=True)
             if gid == "rows":
                 pc1, pc2 = st.columns([4, 1.4], vertical_alignment="bottom")
                 pick = pc1.selectbox("Add a common rule", list(ROW_RULE_PRESETS), key=f"preset_{ctx}_{target}")
@@ -5436,6 +5856,10 @@ def assumptions_panel(ctx="rv", account=None):
                 bad = validate_row_rules(changes["row_rules"]) if "row_rules" in changes else []
                 if bad:
                     changes.pop("row_rules")                                  # a rule that cannot work is never saved
+                bad_t = validate_text_rules(changes["text_rules"]) if "text_rules" in changes else []
+                if bad_t:
+                    changes.pop("text_rules")
+                    bad = bad + bad_t
                 if changes:
                     if on_session:
                         ss.S.update(changes)
@@ -5443,9 +5867,9 @@ def assumptions_panel(ctx="rv", account=None):
                         lib.working_update(target, settings={**S, **changes})
                     ss.profile_ver += 1
                     flash(f"Applied {len(changes)} change(s): " + ", ".join(SETTING_INFO[k][0] for k in list(changes)[:6]) + (" ..." if len(changes) > 6 else "") +
-                          (f". Saved to {target}." if saved else ". Not saved - this SOV has no account yet.") + ((" The row rules were NOT saved: " + "; ".join(bad[:4])) if bad else ""), "warn" if bad else "ok")
+                          (f". Saved to {target}." if saved else ". Not saved - this SOV has no account yet.") + ((" Some rules were NOT saved: " + "; ".join(bad[:4])) if bad else ""), "warn" if bad else "ok")
                 elif bad:
-                    flash("The row rules were not saved: " + "; ".join(bad[:4]), "warn")
+                    flash("The rules were not saved: " + "; ".join(bad[:4]), "warn")
                 else:
                     flash("Nothing changed.", "warn")
                 ss[f"opengrp_{ctx}"] = gid
@@ -5813,6 +6237,9 @@ def page_review():
             banner(f"Row rule <b>{rr['rule']}</b> was skipped: {rr['note']}", "warn")
         elif rr["rows"]:
             banner(f"<b>{rr['rows']:,}</b> row(s) {'deleted' if rr['action'] == 'delete' else 'changed'} by the row rule <b>{rr['rule']}</b> (Excel rows {', '.join(str(x) for x in rr['excel_rows'][:8])}{' ...' if rr['rows'] > 8 else ''}).", "info")
+    tcr = res["recon"].get("Text cleaning", [])
+    if tcr:                                                                     # what the text cleaning rules did, visible without opening anything
+        banner("<b>Text cleaning:</b> " + " ".join(text_report_sentence(x) for x in tcr), "info")
     if miss:
         banner("Still needed before the files are usable: " + ", ".join(miss) + ". Map them in Columns.", "bad")
     elif fails:
@@ -5869,6 +6296,8 @@ def run_action(cid, act, res, ids, code=None):
         if rule not in have:
             have.append(rule)
         ss.S["row_rules"] = have
+    elif k == "text_preset":                                   # saved with the account: the text rule is applied on every SOV from now on
+        ss.S["text_rules"] = add_text_preset(ss.S.get("text_rules"), act["preset"])
     elif k == "exclude":
         ss.S["exclude_rows"] = ", ".join(str(x) for x in sorted(parse_row_list(ss.S.get("exclude_rows", "")) | set(_row_nos(res, ids))))
     elif k == "set_field":
@@ -5995,7 +6424,7 @@ def issue_panel(cid, res):
             elif k == "goto":
                 st.button(act["label"], key=f"act_{cid}_{i}", on_click=goto, args=(act["page"],))
             else:
-                label = act["label"] + (f"  ({len(ids):,} rows)" if k in ("exclude", "set_field", "expiry_plus_1y", "premium_once", "add_rule") else "")
+                label = act["label"] + (f"  ({len(ids):,} rows)" if k in ("exclude", "set_field", "expiry_plus_1y", "premium_once", "add_rule", "text_preset") else "")
                 if st.button(label, key=f"act_{cid}_{i}", type="primary" if i == 0 else "secondary"):
                     run_action(cid, act, res, ids)
                     flash(f"Done: {act['label'].lower()}. The checks have been re-run.")
@@ -6565,7 +6994,7 @@ def page_instructions():
         st.markdown("""
 An **account** is its **rules** - three things, all explicit:
 - **Mapping** - for every SOV column, the field it feeds (or "not used").
-- **Assumptions** - every setting (77 of them), grouped by what they do. Each shows its meaning and the app's default. They are stored in full, so a later change to an app default can never alter an old account.
+- **Assumptions** - every setting (78 of them), grouped by what they do. Each shows its meaning and the app's default. They are stored in full, so a later change to an app default can never alter an old account.
 - **Codes** - the construction, occupancy and roof code chosen for a description.
 
 **Saved as you go.** A mapping row, a code choice or an assumption group saves to the account the moment you apply it. The account then has a *working copy* ahead of its last version: the rules bar says "version v4 - changes saved automatically" and lists what changed, and **&#9670;** marks each changed assumption.
@@ -6657,6 +7086,18 @@ Your SOV, corrections and accepted warnings are only in this browser session; th
 **How do I get UK dates (dd/mm/yyyy) in the files?** Review > Assumptions > *Dates* > set **Date format in the files** to *dd/mm/yyyy (UK)*, or press *Write UK dates*. The group shows a live example from your SOV (2026-01-09 becomes 09/01/2026). The DOL account does this by default. The other setting, *Read SOV text dates day first*, is only about dates typed as text in the SOV (03/04/2026); it never changes the files. Real Excel dates are never ambiguous.
 
 **The app opened the wrong sheet (a Cover Page).** It now picks the data sheet by measuring each sheet and ignoring sheets called Cover, Notes, Readme, Summary and the like. You can still choose the sheet by hand on Upload.
+
+**How do I clean names and addresses (letters, numbers and spaces only, no commas, a maximum length)?** Open Review > Assumptions > *Text cleaning*. There is one rule per field - location name, street address, city, county, account / insured name. Each rule says which *characters* stay, which *words* to remove (Suite, Unit, Floor, Building ...), whether accents go, a *maximum length* (cut at a whole word, or at the exact length) and the *case*. Pick a common one from *Add a common cleaning rule* (for example *Letters, numbers and spaces only*) or edit the table. It is saved with the account. A field with a text rule uses it instead of the *Address text* setting. What changed (how many values, and which step) is shown on Review, in the Data Assumptions sheet and in the Rules file.
+
+**What exactly does 'Letters, numbers and spaces only' do?** Accents become plain letters (Café Müller becomes Cafe Muller); hyphens become spaces (Smith-Jones becomes Smith Jones); apostrophes and full stops are dropped (O'Brien becomes OBrien, Co. becomes Co); & becomes *and*; a comma inside a number is deleted (1,200 Main St becomes 1200 Main St) and any other comma becomes a space (so St,Apt does not glue); tabs, line breaks and non-breaking spaces become one space, and extra spaces are trimmed. *Letters, numbers, spaces and hyphens* is the same but keeps hyphens.
+
+**Are policy numbers cleaned too?** Never. The policy number, the location number and anything built from them (a location name that is the policy number, the VIN fallback policy + number, an account name that falls back to the policy number) are left exactly as they are. Only the SOV's own name and address text is cleaned.
+
+**What about PO Box addresses?** They are kept as they are. Check Q15 flags them so you can replace them with the physical address if you have it.
+
+**What does 'cut at a whole word' mean?** A name longer than the maximum is shortened to the last whole word that fits (Mike Stepchinski LLC Texas Diesel Performance and Automotive Service LLC at 58 becomes Mike Stepchinski LLC Texas Diesel Performance and). Choose *At the exact length* for the Excel tool's behaviour (it cut with Left$, even in the middle of a word).
+
+**What does the Excel tool do that the app does not?** The app's *As the Excel tool* option removes the same 30 special characters, the same accents and the Suite / Unit / Floor / Building words. Differences, on purpose: PO Box is kept (the Excel tool removed the words and left the number); tabs, line breaks and non-breaking spaces become spaces instead of being glued or kept; upper-case accents (Ñ) are handled; German letters become the plain letter (Müller becomes Muller, not Mueller); the curly apostrophe (Gary's) is removed like the straight one; Bldg is removed (the Excel tool's pattern misspelt it).
 
 **What does the geocoder do?** It is optional - RMS geocodes addresses itself on import. It is untested against your RMS tenant; use *Test one address* first.
 
