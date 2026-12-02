@@ -42,12 +42,22 @@ import streamlit as st
 # Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
 # The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
 # ----------------------------------------------------------------------------------------------------------------------
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.7.0"
 APP_DATE = "2026-12-02"
 CHANGELOG = [
-    ("2.6.1", "2026-12-02", [
-        "Fixed: 2.6.0 would not start on Posit Connect (Python 3.11): the FAQ text 'Where is my work saved?' had a backslash inside an f-string expression, which Python 3.12 allows and 3.11 refuses (SyntaxError). "
-        "The sentence is now built outside the f-string. No other logic changed - the files this version makes are identical to 2.6.0.",
+    ("2.7.0", "2026-12-02", [
+        "Row rules (new group of assumptions, saved with the account): delete a row, or change a value, when a test is true. Fields: any mapped field, plus 'Policy suffix' (the text after the second hyphen, e.g. PD5 in CIC1006608-00-PD5). "
+        "Tests: equals, contains, starts / ends with, is blank, matches a pattern, less / more than, and their opposites. They run first, in the order listed. The counts, the Excel rows and the reason appear in the reconciliation, the control totals, "
+        "the review workbook and the Rules file. A quick-add list gives the common rules in one click.",
+        "Avant: a built-in row rule removes every row whose policy suffix does not start with PD (physical damage) - CIC1006608-00-PD5 stays, -NT / -EX / -MI go. Avant now also cuts ZIP codes to 5 digits and fills every currency column "
+        "on the LOC. A saved Avant keeps your rules: the Rules page offers the new built-in rules with one button.",
+        "ZIP codes: US ZIP+4 such as 77521-2291 (or 775212291, or 77521 2291) is cut to 77521. It is the assumption 'ZIP codes cut to 5 digits', and the ZIP check now has a one-click fix for it.",
+        "Negative premium (check Q27): two one-click fixes that save a row rule with the account - set the negative premium to 0, or delete those rows. The Excel rows and the premium difference are explained in the control totals.",
+        "Currency: new field 'Currency' (map a SOV column such as Currency / CCY). Symbols and names are understood ($, £, EUR, Pounds ...); blank uses the account's currency. It fills every currency column of the LOC and the ACC (per policy). "
+        "The Working sheet and the control totals show the currency, and a new check (Q38) flags a currency that is not recognised.",
+        "Accepting a warning is now one click: a big 'Accept this warning' button at the top of the issue (an optional note beside it), and the next issue opens by itself.",
+        "Rules Used / Mapping / Working sheets and the plain-English description cover the new rules. Replays of Rules files made by 2.6.x still reproduce byte for byte (the new assumptions default to off).",
+        "Fixed (2.6.1): 2.6.0 would not start on Posit Connect (Python 3.11) because of a backslash inside an f-string expression in the FAQ text.",
     ]),
     ("2.6.0", "2026-12-02", [
         "Rules rebuilt from the ground up. An account is its rules: mapping, every assumption and the codes. They are saved the moment you change them - there is no Save button - and a numbered version is frozen automatically "
@@ -148,6 +158,7 @@ FIELDS = [
     ("Content Value", "Contents value", "Values", "num", "sum", ""),
     ("BI Value", "Business income value", "Values", "num", "sum", ""),
     ("TIV_Description", "Total TIV per SOV (check only)", "Values", "num", "first", "Used only to reconcile."),
+    ("Currency", "Currency", "Values", "text", "first", "ISO code such as USD or GBP (a symbol or a name such as $ or Pounds is understood). Blank = the account's currency."),
     ("No of Buildings description", "Number of buildings", "Building", "text", "first", ""),
     ("Construction Description", "Construction", "Building", "text", "list", "Several columns are tried in order."),
     ("Occupancy Description", "Occupancy", "Building", "text", "list", "Several columns are tried in order."),
@@ -272,7 +283,7 @@ DEFAULTS = {
     "loc_constants": {}, "acc_constants": {}, "lob_rule": {}, "acc_usertxt2_chars": 0, "acc_name_mode": "insured",
     "designcode_mode": "constant", "fill_down": [], "fix_territories": False,
     "cedant_name": "AmTrust", "cedant_id": "1", "blanket_limit": "1",
-    "ss_ff": False, "ss_scope": "all", "copies_designcode": "0", "skip_checks": [],
+    "ss_ff": False, "ss_scope": "all", "copies_designcode": "0", "skip_checks": [], "row_rules": [],
     "lob_perils": {}, "excl_tokens": [], "bldgs_min": 1, "loc_text_copy": {}, "occ_from_con": False, "unknown_year_offset": 0,
     "exp_default_days": 0, "eqslins_mode": "constant", "acc_usertxt1_lob": False, "combined_ded": "0", "cv_extras": False,
     "ded_suffix_table": {}, "value_zero_default": 0.0, "locname_star_fallback": False, "city_digit_blank": False, "loc_blank_cols": [], "loc_currency_blank": False,
@@ -288,11 +299,11 @@ PROJECT_DEFAULTS = {"name": "", "period": "", "lob": "", "prepared_by": "", "che
 
 # label and plain-English meaning of every assumption (used by the Accounts page and the mapping file)
 SETTING_INFO = {
-    "currency": ("Currency", "Currency written on every value."), "country_default": ("Country when blank", "ISO2 country used when the SOV has none."),
+    "currency": ("Currency when the SOV has none", "Written in every currency column unless a Currency column is mapped (symbols and names such as $ or Pounds are understood)."), "country_default": ("Country when blank", "ISO2 country used when the SOV has none."),
     "dayfirst": ("Dates are day first", "Read text dates as dd/mm/yyyy (UK) instead of mm/dd/yyyy."), "date_out": ("Date format in the files", "Python date format."),
     "year_format": ("Year built written as", "'year' = 4-digit year, 'legacy' = 01/01/yyyy."), "unknown_year": ("Unknown year written as", "Used when year format is 'year'."),
     "year_cap": ("Cap year built at", "0 = no cap."), "strip_unit_words": ("Remove Suite / Unit / Floor words", "Only when address text is cleaned."),
-    "address_clean": ("Address text", "'full' removes punctuation, 'light' keeps the text as it is."), "zip5": ("US ZIP to 5 digits", "Pads leading zeros, trims ZIP+4."),
+    "address_clean": ("Address text", "'full' removes punctuation, 'light' keeps the text as it is."), "zip5": ("ZIP codes cut to 5 digits", "US ZIP codes: 77521-2291 becomes 77521, and 2108 becomes 02108. Off = kept exactly as in the SOV."),
     "peril_EQ": ("Model earthquake", ""), "peril_WS": ("Model windstorm", ""), "peril_TO": ("Model tornado / hail", ""), "peril_FL": ("Model flood", ""), "peril_FR": ("Model fire", ""),
     "blank_means_covered": ("Blank exclusion flag = covered", "If an exclusion column is blank the peril is covered."), "bi_months": ("BI period of indemnity (months)", ""),
     "uncovered_zeros": ("Zero-fill uncovered perils", "Uncovered perils still get CV2 / CV3 = 0, POI and combined deductible filled (as in the DOL files)."),
@@ -336,6 +347,7 @@ SETTING_INFO = {
     "combined_ded": ("Combined deductible written", "The value in every COMBINEDDED column ('0' or blank)."),
     "cv_extras": ("Extra cover columns", "Contents valuation method 3 on EQ / WS / TO / FL and the wind deductible currency, as in the Affordable files."), "ss_scope": ("Storm-surge copies for", "'all' policies, 'flood_policies' (flood cover) or 'wind_flood_policies' (wind and flood cover - as the SS engine)."),
     "skip_checks": ("Checks switched off", "Check ids that do not apply to this account."),
+      "row_rules": ("Row rules", "Delete a row, or change a value, when a test is true - for example delete rows whose policy suffix does not start with PD, or set a negative premium to 0. Applied first, in the order listed."),
     "export_format": ("File format", "'csv' (comma separated) or 'txt' (tab separated). The file extension always follows the format chosen on Export."), "export_layout": ("File layout", "'full', 'apd' or 'dol'."),
     "file_loc": ("LOC file name", "Tokens: {name} {period} {base} {ext}. The extension is set by the file format, so .txt / .csv in a pattern is replaced."), "file_acc": ("ACC file name", "Tokens: {name} {period} {base} {ext}. The extension is set by the file format."),
 }
@@ -344,9 +356,133 @@ SETTING_INFO = {
 def fmt_value(v):
     if isinstance(v, bool):
         return "Yes" if v else "No"
+    if isinstance(v, list) and v and all(isinstance(x, dict) and "test" in x for x in v):
+        return " | ".join(describe_row_rule(x) for x in v)
     if isinstance(v, (dict, list)):
         return json.dumps(v, ensure_ascii=False) if v else "-"
     return str(v)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Row rules: account-level rules that delete a row, or change a value, before anything else happens.
+#   A rule = (field, test, value, action).  Fields: any mapped field, or POLICY_SUFFIX (the text after the second hyphen of the policy number).
+# ----------------------------------------------------------------------------------------------------------------------
+SUFFIX_FIELD = "POLICY_SUFFIX"
+SUFFIX_LABEL = "Policy suffix (after the 2nd hyphen, e.g. PD5)"
+ROW_RULE_TESTS = {"eq": "equals", "ne": "does not equal", "contains": "contains", "not_contains": "does not contain", "starts": "starts with", "not_starts": "does not start with",
+                  "ends": "ends with", "not_ends": "does not end with", "blank": "is blank", "notblank": "is not blank", "regex": "matches the pattern", "not_regex": "does not match the pattern",
+                  "lt": "is less than (number)", "le": "is at most (number)", "gt": "is more than (number)", "ge": "is at least (number)"}
+ROW_RULE_ACTIONS = {"delete": "Delete the row", "set": "Set the field to"}
+_NO_VALUE_TESTS = {"blank", "notblank"}
+_NUMERIC_TESTS = {"lt", "le", "gt", "ge"}
+_RULE_SCOPE = {"Premium": ("premium",), "Building Value": ("tiv",), "Content Value": ("tiv",), "BI Value": ("tiv",), "Limit": ("tiv",), "ACCNTNUM": ("accounts",)}
+
+
+def row_field_label(k):
+    return SUFFIX_LABEL if k == SUFFIX_FIELD else (FIELD_BY_KEY[k][1] if k in FIELD_BY_KEY else str(k))
+
+
+ROW_FIELD_OPTIONS = ["Policy | " + SUFFIX_LABEL] + [field_option(f[0]) for f in FIELDS]
+ROW_FIELD_OPTION_TO_KEY = {"Policy | " + SUFFIX_LABEL: SUFFIX_FIELD, **{field_option(f[0]): f[0] for f in FIELDS}}
+ROW_FIELD_KEY_TO_OPTION = {v: k for k, v in ROW_FIELD_OPTION_TO_KEY.items()}
+
+
+def normalize_rule(r) -> dict:
+    """Every rule has the same six text keys, so it compares, saves and replays the same way wherever it came from."""
+    r = dict(r or {})
+    t = lambda k: "" if r.get(k) is None else str(r.get(k)).strip()
+    out = {"name": t("name"), "field": t("field"), "test": t("test"), "value": t("value"), "action": t("action") or "delete", "set_to": t("set_to")}
+    if not out["name"]:
+        base = f"{row_field_label(out['field'])} {ROW_RULE_TESTS.get(out['test'], out['test'])}" + ("" if out["test"] in _NO_VALUE_TESTS else f" {out['value']}")
+        out["name"] = ("Delete rows where " if out["action"] == "delete" else f"Set to {out['set_to']} where ") + base
+    return out
+
+
+def describe_row_rule(r) -> str:
+    r = normalize_rule(r)
+    cond = f"{row_field_label(r['field'])} {ROW_RULE_TESTS.get(r['test'], r['test']).replace(' (number)', '')}" + ("" if r["test"] in _NO_VALUE_TESTS else f" '{r['value']}'")
+    act = "the row is deleted" if r["action"] == "delete" else f"{row_field_label(r['field'])} is set to '{r['set_to']}'"
+    return f"{r['name']}: where {cond}, {act}."
+
+
+def validate_row_rules(rules) -> list:
+    """Plain-English problems with a list of rules ([] = fine)."""
+    out = []
+    for i, r0 in enumerate(rules or [], 1):
+        r = normalize_rule(r0)
+        who = f"Rule {i} ({r['name']})"
+        if r["field"] != SUFFIX_FIELD and r["field"] not in FIELD_BY_KEY:
+            out.append(f"{who}: choose a field")
+            continue
+        if r["test"] not in ROW_RULE_TESTS:
+            out.append(f"{who}: choose a test (When)")
+            continue
+        if r["action"] not in ROW_RULE_ACTIONS:
+            out.append(f"{who}: choose Delete the row or Set the field to")
+            continue
+        if r["test"] not in _NO_VALUE_TESTS and r["value"] == "":
+            out.append(f"{who}: the test needs a value")
+        if r["test"] in _NUMERIC_TESTS and parse_num(r["value"]) != parse_num(r["value"]):
+            out.append(f"{who}: '{r['value']}' is not a number")
+        if r["test"] in ("regex", "not_regex"):
+            try:
+                re.compile(r["value"])
+            except re.error as e:
+                out.append(f"{who}: the pattern is not valid ({e})")
+        if r["action"] == "set" and r["field"] == SUFFIX_FIELD:
+            out.append(f"{who}: the policy suffix cannot be changed, only used to delete rows")
+    return out
+
+
+RULE_NONPD = normalize_rule({"name": "Remove non-PD policies", "field": SUFFIX_FIELD, "test": "not_starts", "value": "PD", "action": "delete"})
+RULE_NEG_ZERO = normalize_rule({"name": "Negative premium set to 0", "field": "Premium", "test": "lt", "value": "0", "action": "set", "set_to": "0"})
+RULE_NEG_DELETE = normalize_rule({"name": "Delete rows with a negative premium", "field": "Premium", "test": "lt", "value": "0", "action": "delete"})
+RULE_NO_POLICY = normalize_rule({"name": "Delete rows with no policy number", "field": "ACCNTNUM", "test": "blank", "action": "delete"})
+ROW_RULE_PRESETS = {"Delete rows whose policy suffix is not PD (physical damage)": RULE_NONPD, "Set a negative premium to 0": RULE_NEG_ZERO,
+                    "Delete rows with a negative premium": RULE_NEG_DELETE, "Delete rows with no policy number": RULE_NO_POLICY}
+_RULE_COLS = ["Rule name", "Field", "When", "Value", "Then", "Set to"]
+_TEST_LABEL_TO_KEY = {v: k for k, v in ROW_RULE_TESTS.items()}
+_ACTION_LABEL_TO_KEY = {v: k for k, v in ROW_RULE_ACTIONS.items()}
+
+
+def row_rules_to_df(rules) -> "pd.DataFrame":
+    rows = []
+    for r0 in rules or []:
+        r = normalize_rule(r0)
+        rows.append({"Rule name": r["name"], "Field": ROW_FIELD_KEY_TO_OPTION.get(r["field"], ""), "When": ROW_RULE_TESTS.get(r["test"], ""), "Value": r["value"],
+                     "Then": ROW_RULE_ACTIONS.get(r["action"], ""), "Set to": r["set_to"]})
+    return pd.DataFrame(rows, columns=_RULE_COLS)
+
+
+def row_rules_from_df(df) -> list:
+    out = []
+    for _, r in df.iterrows():
+        cell = lambda k: "" if (k not in r.index or pd.isna(r[k])) else str(r[k]).strip()
+        if not any(cell(k) for k in _RULE_COLS):
+            continue
+        out.append(normalize_rule({"name": cell("Rule name"), "field": ROW_FIELD_OPTION_TO_KEY.get(cell("Field"), ""), "test": _TEST_LABEL_TO_KEY.get(cell("When"), ""), "value": cell("Value"),
+                                   "action": _ACTION_LABEL_TO_KEY.get(cell("Then"), "delete"), "set_to": cell("Set to")}))
+    return out
+
+
+def _row_rule_diff(a, b) -> list:
+    na, nb = [normalize_rule(x) for x in (a or [])], [normalize_rule(x) for x in (b or [])]
+    return [f"Row rule added: {describe_row_rule(x)}" for x in nb if x not in na] + [f"Row rule removed: {describe_row_rule(x)}" for x in na if x not in nb]
+
+
+_CCY = {"$": "USD", "US$": "USD", "USD$": "USD", "US DOLLAR": "USD", "US DOLLARS": "USD", "DOLLAR": "USD", "DOLLARS": "USD", "£": "GBP", "POUND": "GBP", "POUNDS": "GBP", "STERLING": "GBP",
+        "POUND STERLING": "GBP", "€": "EUR", "EURO": "EUR", "EUROS": "EUR", "C$": "CAD", "CA$": "CAD", "CDN": "CAD", "CDN$": "CAD", "CANADIAN DOLLAR": "CAD", "CANADIAN DOLLARS": "CAD",
+        "A$": "AUD", "AU$": "AUD", "AUSTRALIAN DOLLAR": "AUD", "AUSTRALIAN DOLLARS": "AUD", "¥": "JPY", "YEN": "JPY", "CHF": "CHF", "SWISS FRANC": "CHF", "SWISS FRANCS": "CHF"}
+
+
+def norm_currency(x: str) -> str:
+    """'' for blank, an ISO-style 3-letter code, or '?text' when it cannot be understood."""
+    s = re.sub(r"\s+", " ", str(x or "").strip()).upper()
+    if not s:
+        return ""
+    if s in _CCY:
+        return _CCY[s]
+    return s if re.fullmatch(r"[A-Z]{3}", s) else "?" + str(x).strip()
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -423,18 +559,24 @@ BUILTIN_PROFILES = {
     "Avant": {"description": "Avant (Commercial Auto, PD policies). Built from your 202512 workbook and final files: every vehicle is a location, value = the SOV value (25,000 where zero or '-'), deductible looked up from the policy suffix "
                              "(PD1 1,000, PD2 2,500, PD5 5,000, PDX 10,000, -NY 1,000), all five perils, construction 45 / occupancy 0, year = model year (01/01/yyyy), location number = record number, "
                              "location name = VIN (policy + number where the VIN has *), account name = the first location's name, ACC policy number cut to 17 characters, dd/mm/yyyy dates, "
-                             "no LOC currencies, site limit = value, SS and FF copies for every policy (all have flood). 87-column LOC and 28-column ACC layouts.",
+                             "every currency column filled, ZIP codes cut to 5 digits, non-PD policies removed (policy suffix not starting PD), site limit = value, SS and FF copies for every policy (all have flood). 87-column LOC and 28-column ACC layouts.",
               "lob": "ComAuto_Programs", "columns": _AVANT_COLS,
               "settings": {"use_default_codes": True, "default_con": "45", "default_occ": "0", "value_zero_default": 25000.0, "limit_as_building": False, "ded_mode": "column",
                            "ded_suffix_table": {"PD1": 1000, "PD2": 2500, "PD5": 5000, "PDX": 10000, "PD1-NY": 1000, "PD-NY": 1000, "PD2-NY": 1000, "NT": 1000, "EX": 1000, "MI": 1000, "NT-NY": 1000, "EX-NY": 1000},
                            "locnum_mode": "global", "locname_mode": "sov", "locname_star_fallback": True, "acc_name_mode": "first_locname", "city_digit_blank": True,
-                           "address_clean": "light", "strip_unit_words": False, "zip5": False, "year_format": "legacy", "date_out": "%d/%m/%Y", "sitelim_mode": "tiv", "omit_cv23": True,
-                           "loc_currency_blank": True, "loc_blank_cols": ["NUMBLDGS", "NUMSTORIES", "FLOORAREA"], "policynum_chars": 17, "copies_sitelim_zero": True, "acc_usertxt2_chars": 3, "blanket_limit": "",
+                           "address_clean": "light", "strip_unit_words": False, "year_format": "legacy", "date_out": "%d/%m/%Y", "sitelim_mode": "tiv", "omit_cv23": True,
+                           "row_rules": [RULE_NONPD], "loc_blank_cols": ["NUMBLDGS", "NUMSTORIES", "FLOORAREA"], "policynum_chars": 17, "copies_sitelim_zero": True, "acc_usertxt2_chars": 3, "blanket_limit": "",
                            "cedant_name": "Amtrust", "premium_basis": "sum", "designcode_mode": "wind_flood_policy", "ss_ff": True, "ss_scope": "flood_policies", "export_layout": "avant",
                            "export_format": "csv", "file_loc": "locexp_{base}.{ext}", "file_acc": "accexp_{base}.{ext}", "skip_checks": ["Q35"],
                            "loc_constants": {"USERID1": "AUI_10_Avant", "USERID2": "AMT_Auto", "USERTXT1": "Auto", "USERTXT2": "Auto"},
                            "acc_constants": {"USERDEF1": "ComAuto_Programs", "USERDEF2": "AUI", "USERTXT1": "Avant", "LOBNAME": "ComAuto_Programs"}}},
 }
+
+
+# What changed in a built-in account since the app last shipped it. A SAVED copy of the account is never changed silently: the Rules page offers these once, with a button.
+BUILTIN_UPDATES = {"Avant": {"rev": "2.7.0", "settings": {"zip5": True, "loc_currency_blank": False, "row_rules": [RULE_NONPD]},
+                             "text": "ZIP codes cut to 5 digits (77521-2291 becomes 77521), every currency column filled, and a row rule that removes policies whose suffix is not PD (physical damage).",
+                             "note": "Built-in Avant rules updated in 2.7.0"}}
 
 
 def new_profile(name: str, spec: dict | None = None, builtin: bool = False) -> dict:
@@ -663,8 +805,11 @@ SECTIONS = ("col_map", "con", "occ", "sec", "geo", "prefs", "profiles", "history
 HISTORY_MAX = 500
 
 
+NEW_KEYS_270 = ("row_rules",)
+
+
 class Library:
-    VERSION = 4
+    VERSION = 5
     FUZZY_HEADER = 0.9
 
     def __init__(self, folder: str | None = None):
@@ -773,6 +918,19 @@ class Library:
                                                          "An upgrade rule in 2.4 / 2.5 had changed it every time the app started. Change it back on the Rules page if you chose it on purpose.", "summary": []})
         for p_ in d.get("profiles", {}).values():          # v2.6: every saved account knows which content is its current version, and stores every assumption explicitly
             Library.ensure_frozen(p_)
+        if d.get("v", 1) < 5:                              # v2.7 added assumptions: a saved account with no unsaved changes must not look changed because of them
+            for p_ in d.get("profiles", {}).values():
+                if p_.get("frozen_hash") is None:
+                    continue
+                c_ = rules_content(p_)
+                old_c = copy.deepcopy(c_)
+                for k_ in NEW_KEYS_270:
+                    old_c["settings"].pop(k_, None)
+                if rules_hash(old_c) == p_["frozen_hash"]:
+                    p_["frozen_hash"] = rules_hash(c_)
+                    snap_ = (p_.get("snapshots") or {}).get(str(p_.get("version", 1)))
+                    if snap_:
+                        snap_["content"], snap_["hash"] = c_, p_["frozen_hash"]
         d["v"] = Library.VERSION
         for h in KNOWN_UNUSED_HEADERS:  # libraries created earlier gain the known Auto headers without touching your own entries
             d["col_map"].setdefault(canon_key(h), {"f": "-", "o": h, "by": "seed", "on": "seed"})
@@ -1081,6 +1239,25 @@ class Library:
         c = rules_content(p)
         p["frozen_hash"] = rules_hash(c)
         p.setdefault("snapshots", {})[str(p.get("version", 1))] = {"content": c, "hash": p["frozen_hash"], "on": _now(), "by": _who(), "note": (p.get("history") or [{}])[-1].get("note", "")}
+        self._store(p)
+
+    # -- built-in updates ----------------------------------------------------------------------------------------------
+    def builtin_update_pending(self, name: str):
+        """-> {setting: new value} when a SAVED copy of a built-in account lacks rules the app now ships; None otherwise."""
+        up, stored = BUILTIN_UPDATES.get(name), self.d["profiles"].get(name)
+        if not up or not stored or stored.get("builtin_rev") == up["rev"]:
+            return None
+        eff = profile_effective_settings(stored)
+        return {k: v for k, v in up["settings"].items() if eff.get(k) != v} or None
+
+    def resolve_builtin_update(self, name: str, apply: bool):
+        up = BUILTIN_UPDATES[name]
+        diff = self.builtin_update_pending(name)
+        if apply and diff:
+            eff = profile_effective_settings(self.d["profiles"][name])
+            self.working_update(name, settings={**eff, **diff}, note=up["note"])
+        p = self._stored_or_new(name)
+        p["builtin_rev"] = up["rev"]
         self._store(p)
 
     # -- lookups ---------------------------------------------------------------------------------------------------
@@ -1445,6 +1622,7 @@ SYNONYMS = [
     ("Construction Description", r"construct|\bconst\b|\bcons\b|frame type|building type|\bconstr\b"),
     ("Occupancy Description", r"occup|\buse\b|class description|business type|type of business|operations"),
     ("Premium", r"^(total |annual |gross |net |policy |written )?(premium|prem)( amount| amt)?$"),
+    ("Currency", r"^(currency|currency code|currency cd|ccy|curr|cur)$"),
     ("Wind Deductible", r"(wind|hail|\bws\b).*(deduct|\bded\b)|(deduct|\bded\b).*(wind|hail)"),
     ("Deductible", r"^(deduct|deductible|ded|ded\d*|deductible amount)$"),
     ("Limit", r"^(limit|policy limit|site limit|loss limit)$"),
@@ -1909,9 +2087,108 @@ def parse_row_list(text: str) -> set:
 
 
 # ----------------------------------------------------------------------------------------------------------------------
+# Applying the row rules
+# ----------------------------------------------------------------------------------------------------------------------
+def _rule_values(W, key):
+    """-> (text series, function giving the number series) for a field, or None when the SOV has no column for it."""
+    if key == SUFFIX_FIELD:
+        a = W.get("ACCNTNUM")
+        if a is None or isinstance(a, list):
+            return None
+        a = uniq_map(a, lambda x: _WS.sub(" ", x.replace('"', "").replace("'", "")).strip())
+        text = a.str.extract(r"^[^-]+-[^-]+-(.*)$")[0].fillna("").str.strip()
+        return text, (lambda: uniq_map(text, parse_num).astype(float))
+    v = W.get(key)
+    if v is None:
+        return None
+    if isinstance(v, list):                              # fields that add up or try several columns
+        text = first_nonblank(v)
+        def num():
+            return pd.concat([num_series(c)[0] for c in v], axis=1).sum(axis=1, min_count=1)
+        return text, num
+    return v, (lambda: uniq_map(v, parse_num).astype(float))
+
+
+def _rule_mask(test, text, numfn, value):
+    t = text.str.strip()
+    u, v = t.str.upper(), str(value).strip()
+    vu = v.upper()
+    if test == "eq":
+        return u == vu
+    if test == "ne":
+        return u != vu
+    if test == "contains":
+        return u.str.contains(re.escape(vu), regex=True)
+    if test == "not_contains":
+        return ~u.str.contains(re.escape(vu), regex=True)
+    if test == "starts":
+        return u.str.startswith(vu)
+    if test == "not_starts":
+        return ~u.str.startswith(vu)
+    if test == "ends":
+        return u.str.endswith(vu)
+    if test == "not_ends":
+        return ~u.str.endswith(vu)
+    if test == "blank":
+        return t == ""
+    if test == "notblank":
+        return t != ""
+    if test in ("regex", "not_regex"):
+        rx = re.compile(v, re.I)
+        m = uniq_map(t, lambda x: bool(rx.search(x))).astype(bool)
+        return m if test == "regex" else ~m
+    f = parse_num(v)
+    num = numfn()
+    m = {"lt": num < f, "le": num <= f, "gt": num > f, "ge": num >= f}[test]
+    return m.fillna(False).astype(bool)
+
+
+def apply_row_rules(raw: pd.DataFrame, mapping: dict, rules):
+    """Run the account's row rules in order. -> (raw with 'set' rules applied, rows deleted (bool series), one result per rule).
+    A rule that cannot run (field not mapped, bad pattern) is skipped and says why - it never stops the run."""
+    deleted = pd.Series(False, index=raw.index)
+    results = []
+    rules = [normalize_rule(r) for r in (rules or [])]
+    if not rules or not len(raw):
+        return raw, deleted, results
+    raw = raw.copy()
+    W = combine_fields(raw, mapping)
+    for r in rules:
+        res = {"rule": r["name"], "field": r["field"], "test": r["test"], "value": r["value"], "action": r["action"], "set_to": r["set_to"], "rows": 0, "excel_rows": [], "note": ""}
+        results.append(res)
+        bad = validate_row_rules([r])
+        if bad:
+            res["note"] = "; ".join(bad)
+            continue
+        got = _rule_values(W, r["field"])
+        if got is None:
+            res["note"] = f"{row_field_label(r['field'])} is not mapped to a column in this SOV, so the rule was skipped."
+            continue
+        text, numfn = got
+        mask = _rule_mask(r["test"], text, numfn, r["value"]) & ~deleted
+        res["rows"] = int(mask.sum())
+        res["excel_rows"] = [int(x) for x in raw.loc[mask, "_row"].tolist()[:200]]
+        if not mask.any():
+            continue
+        if r["action"] == "delete":
+            deleted = deleted | mask
+        else:
+            cols = [c for c, k in mapping.items() if k == r["field"] and c in raw.columns]
+            if FIELD_BY_KEY[r["field"]][4] == "first":
+                for c in cols:
+                    raw.loc[mask, c] = r["set_to"]
+            else:                                        # a field built from several columns: the first carries the value, the others are cleared
+                raw.loc[mask, cols[0]] = r["set_to"]
+                for c in cols[1:]:
+                    raw.loc[mask, c] = ""
+            W = combine_fields(raw, mapping)
+    return raw, deleted, results
+
+
+# ----------------------------------------------------------------------------------------------------------------------
 # The checks: one catalog feeds the QC, the Fix panel and the Instructions page, so they cannot drift apart.
 #   fields  = what the user can edit for the affected rows (EDIT_FIELDS keys)
-#   actions = one-click fixes   kinds: setting | exclude | set_field | expiry_plus_1y | fill_down | default_code | premium_once | goto
+#   actions = one-click fixes   kinds: setting | exclude | set_field | expiry_plus_1y | fill_down | default_code | premium_once | add_rule | goto
 # ----------------------------------------------------------------------------------------------------------------------
 EDIT_FIELDS = {   # key -> (label, working-table column, kind)
     "ACCNTNUM": ("Policy", "ACCNTNUM", "text"), "LOCNUM": ("Loc no.", "LOCNUM", "text"),
@@ -1919,7 +2196,7 @@ EDIT_FIELDS = {   # key -> (label, working-table column, kind)
     "State_Description": ("State", "State (SOV)", "text"), "Postalcode_Original": ("ZIP", "ZIP (SOV)", "text"),
     "Country Description": ("Country", "Country (SOV)", "text"), "Lat": ("Latitude", "LAT", "num"), "Long": ("Longitude", "LON", "num"),
     "Building Value": ("Building", "Building", "num"), "Content Value": ("Contents", "Contents", "num"), "BI Value": ("BI", "BI", "num"),
-    "Premium": ("Premium", "Premium", "num"),
+    "Premium": ("Premium", "Premium", "num"), "Currency": ("Currency", "Currency (SOV)", "text"),
     "Yearbuilt description": ("Year built", "Year built (SOV)", "text"), "No of stories description": ("Stories", "Stories (SOV)", "text"),
     "FloorArea_Description": ("Floor area", "Floor area (SOV)", "text"),
     "Incep_Description": ("Inception", "Inception (SOV)", "text"), "Exp_Description": ("Expiry", "Expiry (SOV)", "text"),
@@ -1961,7 +2238,8 @@ CHECKS = {
             "Add the missing parts.", _ADDR, []),
     "Q12": ("Critical", "US state recognised", "The state is not a US state code or name.", "Type the 2-letter state code.", ["State_Description"], []),
     "Q13": ("Warning", "Country recognised", "The country is not recognised.", "Type the country name or 2-letter code.", ["Country Description"], []),
-    "Q14": ("Warning", "US ZIP is 5 digits", "A US ZIP code is not 5 digits.", "Type the 5-digit ZIP.", ["Postalcode_Original"], []),
+    "Q14": ("Warning", "US ZIP is 5 digits", "A US ZIP code is not 5 digits (for example 77521-2291).", "Cut ZIP+4 codes to 5 digits with one click, or type the 5-digit ZIP.", ["Postalcode_Original"],
+            [{"kind": "setting", "label": "Cut ZIP codes to 5 digits (77521-2291 becomes 77521)", "set": {"zip5": True}}]),
     "Q15": ("Warning", "PO Box addresses", "A PO Box cannot be placed on a building; it usually geocodes to the post office.",
             "Replace with the physical address if you have it, otherwise accept the warning.", _ADDR, []),
     "Q16": ("Critical", "Latitude / longitude valid", "A coordinate is out of range, is 0 / 0, or is not a number. It is ignored in the files until fixed.",
@@ -1983,7 +2261,10 @@ CHECKS = {
     "Q25": ("Info", "Location name 100 characters or fewer", "The location name is longer than 100 characters and is trimmed.", "Nothing needed.", [], []),
     "Q26": ("Warning", "Computed TIV matches TIV stated in the SOV", "The total of the value columns differs from the SOV's own TIV column by more than 0.5%.",
             "Check which value columns are mapped, or the values.", _VALS, []),
-    "Q27": ("Warning", "Premium not negative", "The premium is negative.", "Check the premium.", ["Premium"], []),
+    "Q27": ("Warning", "Premium not negative", "The premium is negative - usually a cancellation or an endorsement that returned premium, so it is not a positive premium for the policy.",
+            "Set the negative premium to 0, or delete those rows. Either is saved as a row rule with the account, so it is applied every time.", ["Premium"],
+            [{"kind": "add_rule", "label": "Set negative premiums to 0 (saved as a row rule)", "rule": RULE_NEG_ZERO},
+             {"kind": "add_rule", "label": "Delete rows with a negative premium (saved as a row rule)", "rule": RULE_NEG_DELETE}]),
     "Q28": ("Warning", "Policy number 20 characters or fewer", "The policy number is long and may be truncated by RMS.", "Shorten it if you can.", ["ACCNTNUM"], []),
     "Q29": ("Warning", "Only a BI value (no building or contents)", "The location has business income but no property value.", "Check the values.", _VALS, []),
     "Q30": ("Warning", "Mobile home TIV over $5m", "A mobile home above $5m is unusual.", "Check the construction and the values.", ["BLDGCLASS"] + _VALS, []),
@@ -2000,6 +2281,11 @@ CHECKS = {
             "on every row of the policy, so the account's premium is overstated when the rows are added up.",
             "Count the premium once per policy (the first row keeps it, the repeats are set to 0), or correct the premium row by row.", ["Premium"],
             [{"kind": "premium_once", "label": "Count the premium once per policy"}]),
+    "Q38": ("Warning", "Currency recognised", "The currency is not a 3-letter code (such as USD) and is not a symbol or name the app knows ($, £, Pounds ...). The account's currency was used for these rows.",
+            "Type the 3-letter currency code, or use the account's currency.", ["Currency"], [{"kind": "set_field", "label": "Use the account's currency for these rows", "fields": ["Currency"], "value": ""}]),
+    "Q39": ("Critical", "At least one row is left", "Every row of the SOV was removed - by a row rule, by 'Exclude Excel rows', by a totals / duplicate / no-address clean-up, or because the header row is wrong. There is nothing to export.",
+            "Check the row rules and the 'Exclude Excel rows' list on Review, and the header row on Upload. A row rule that matches every row (for example 'Remove non-PD policies' on a SOV with no PD suffix) is the usual cause.", [],
+            [{"kind": "goto", "label": "Go to Review", "page": "Review"}]),
     "Q35": ("Warning", "Top 10 locations by TIV are complete", "The ten biggest locations drive the loss. They should have construction, occupancy, year, stories, floor area and coordinates.",
             "Fill in what is missing for these ten.", ["BLDGCLASS", "OCCTYPE", "Yearbuilt description", "No of stories description", "FloorArea_Description", "Lat", "Long"], []),
 }
@@ -2150,6 +2436,60 @@ def _join_us(a: pd.Series, b: pd.Series) -> pd.Series:
     return (a + "_" + b).where((a != "") & (b != ""), a + b)
 
 
+def _empty_build(raw, raw_src, mapping_src, S, project, lib, ov, removed, n_raw, total_rows, rule_res, edit_log, n_user_excluded, n_dups, n_nonmod, t0):
+    """Every row was removed. Return a complete, empty result with a critical check that says why - nothing downstream has to cope with zero rows."""
+    Ws = combine_fields(raw_src, mapping_src)
+    sv = []
+    for k in ("Building Value", "Content Value", "BI Value"):
+        v_, _, _ = _values(Ws, k, n_raw)
+        v_.index = raw_src.index
+        sv.append(v_)
+    tot_mask = raw["_row"].isin(total_rows) & (raw["_row"].isin(removed["totals"]) | raw["_row"].isin(removed["user"]))
+    sov_tiv = float((sv[0] + sv[1] + sv[2])[~tot_mask].sum())
+    prem0 = pd.Series(np.zeros(n_raw), index=raw_src.index)
+    for c_ in (Ws.get("Premium") or []):
+        v_, _ = num_series(c_)
+        prem0 = prem0 + (v_.abs() if S["premium_abs"] else v_).fillna(0)
+    n_sov = n_raw - int(tot_mask.sum())
+    reasons, items = [], []
+    for rr in rule_res:
+        if rr["note"]:
+            reasons.append(f"Row rule '{rr['rule']}' was not applied: {rr['note']}")
+        elif rr["rows"] and rr["action"] == "delete":
+            reasons.append(f"{rr['rows']} row(s) deleted by the row rule '{rr['rule']}'.")
+            items.append((reasons[-1], ("rows",)))
+    if n_user_excluded:
+        reasons.append(f"{n_user_excluded} row(s) excluded by you.")
+        items.append((reasons[-1], ("rows",)))
+    if not items:
+        items.append(("Every row was removed.", ("rows",)))
+    reasons.append("No rows are left.")
+    text_cols = ["_id", "_row", "Sheet", "ACCNTNUM", "LOCNUM", "LOCNAME", "Street (SOV)", "City (SOV)", "State (SOV)", "ZIP (SOV)", "Country (SOV)", "Construction (SOV)", "Construction source",
+                 "Occupancy (SOV)", "Occupancy source", "Year built (SOV)", "Stories (SOV)", "Floor area (SOV)", "Inception (SOV)", "Expiry (SOV)", "Currency (SOV)", "Currency", "ST", "ZIP", "CTRY",
+                 "Geocode level", "BLDGCLASS", "OCCTYPE", "Issues"]
+    num_cols = ["Building", "Contents", "BI", "TIV", "% of TIV", "Premium", "LAT", "LON", "Year built", "Stories", "Floor area", "NUMBLDGS", "Limit"]
+    work = pd.DataFrame({**{c: pd.Series([], dtype=object) for c in text_cols}, **{c: pd.Series([], dtype=float) for c in num_cols},
+                         "inc": pd.Series([], dtype="datetime64[ns]"), "exp": pd.Series([], dtype="datetime64[ns]")})
+    qc_rows = []
+    for cid, (sev, nm, _h, how, _f, _a) in CHECKS.items():
+        fail = cid == "Q39"
+        qc_rows.append({"ID": cid, "Check": nm, "Severity": sev, "Status": "FAIL" if fail else ("OFF" if cid in set(S.get("skip_checks") or []) else "PASS"), "Rows": n_raw if fail else 0,
+                        "Example rows": "", "Note": how if fail else ""})
+    pol = pd.DataFrame({c: pd.Series([], dtype=object) for c in ["ACCNTNUM", "inc", "exp", "name", "lob", "lob_raw", "cur"] + ["cov_" + p for p, _, _ in PERILS]} |
+                       {"prem": pd.Series([], dtype=float), "locs": pd.Series([], dtype=int)})
+    tables = {k: pd.DataFrame(columns=["desc", "code", "src", "locs", "tiv", "conf", "label", "nd"]) for k in ("con", "occ")}
+    tables["sec_unmapped"] = pd.DataFrame(columns=["modifier", "desc", "locs"])
+    recon = {"SOV rows": n_sov, "Cleansed rows": 0, "Row difference": n_sov, "SOV TIV (mapped value columns)": sov_tiv, "Cleansed TIV": 0.0, "TIV difference": -sov_tiv, "Prorated TIV": 0.0,
+             "Prorated %": 0.0, "Blanket TIV": 0.0, "Reasons": " ".join(reasons), "Reason items": items, "Row rules": rule_res, "Policies": 0, "Currency": S["currency"], "Building": 0.0, "Contents": 0.0, "BI": 0.0,
+             "Limits/deductibles from SOV": False, "Removed rows": removed}
+    control = {"raw_rows": int(n_raw), "totals_rows": int(tot_mask.sum()), "sov_rows": int(n_sov), "sov_policies": 0, "sov_tiv": sov_tiv, "sov_premium": float(prem0[~tot_mask].sum()),
+               "cleansed_policies": 0, "cleansed_premium": 0.0, "no_policy_rows": 0}
+    books = {"con": CodeBook("con", lib, ov.get("con", {}), S["unknown_con"]), "occ": CodeBook("occ", lib, ov.get("occ", {}), S["unknown_occ"])}
+    return {"work": work, "loc": pd.DataFrame(columns=LOC_ALL, dtype=object), "acc": pd.DataFrame(columns=ACC_ALL, dtype=object), "pol": pol, "qc": pd.DataFrame(qc_rows), "issues": {"Q39": []},
+            "recon": recon, "control": control, "sec_used": {}, "tables": tables, "edit_log": edit_log, "books": books, "covered": {p: 0 for p, _, _ in PERILS}, "seconds": round(time.time() - t0, 2),
+            "n_nonmod_rows": n_nonmod, "total_rows": total_rows, "settings": S, "default_codes": bool(S["use_default_codes"]), "empty": True}
+
+
 def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library, overrides: dict | None = None, edits: dict | None = None) -> dict:
     t0 = time.time()
     ov = overrides or {}
@@ -2160,13 +2500,15 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     raw_src, mapping_src = raw, mapping                      # the SOV exactly as received: the SOV figures never include your corrections or fill-down
     raw, mapping, edit_log, code_edits = apply_edits(raw, mapping, edits, S)
     n_raw = len(raw)
+    raw, rule_del, rule_res = apply_row_rules(raw, mapping, S.get("row_rules"))      # row rules: delete a row or change a value, before anything else
 
     # ---- 0. rows removed before anything else (user list, duplicates, totals, non-modellable) -------------------------
     W0 = combine_fields(raw, mapping)
     excl = parse_row_list(S.get("exclude_rows", ""))
     keep = ~raw["_row"].isin(excl)
     n_user_excluded = int((~keep).sum())
-    removed = {"user": sorted(int(x) for x in raw.loc[~keep, "_row"]), "dups": [], "nonmod": [], "totals": []}
+    removed = {"user": sorted(int(x) for x in raw.loc[~keep, "_row"]), "dups": [], "nonmod": [], "totals": [], "rules": sorted(int(x) for x in raw.loc[rule_del & keep, "_row"])}
+    keep = keep & ~rule_del
     n_dups = 0
     if S["drop_duplicates"]:
         keys = [raw[c] for c in raw.columns if c not in ("_row", "_id", "SOV sheet")]
@@ -2216,6 +2558,8 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
 
     R = raw[keep].reset_index(drop=True)
     n = len(R)
+    if n == 0:
+        return _empty_build(raw, raw_src, mapping_src, S, project, lib, ov, removed, n_raw, total_rows, rule_res, edit_log, n_user_excluded, n_dups, n_nonmod, t0)
     W = combine_fields(R, mapping)
     blank = pd.Series([""] * n, index=R.index)
 
@@ -2530,6 +2874,9 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
 
     # ---- 9. assemble LOC ---------------------------------------------------------------------------------------------
     cur = S["currency"]
+    cur_s = uniq_map(g("Currency"), norm_currency)                 # per row: the SOV's currency where it has one, otherwise the account's
+    cur_unres = cur_s.str.startswith("?")
+    cur_s = cur_s.where(~cur_unres & (cur_s != ""), cur)
     L = {k: blank for k in LOC_ALL}
     L["ACCNTNUM"] = acc
     L["LOCNUM"] = locnum
@@ -2604,7 +2951,7 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         cded = pd.Series(str(S.get("combined_ded", "0")), index=R.index)
         L[p + "COMBINEDDED"] = blank if S.get("omit_cv23") else (cded if uz else cded.where(cov, ""))
         for s_ in ("CV1VCUR", "CV2VCUR", "CV9VCUR", "CV3VCUR", "SITEDCUR", "COMBINEDDCUR"):
-            L[p + s_] = pd.Series(cur, index=R.index)
+            L[p + s_] = cur_s
         L[p + "SITELIM"] = sl.where(cov, "")
     if S.get("designcode_mode") in ("wind_flood_policy", "flood_policy"):          # the SS engine: 1 when the account has both wind (type 2) and flood (type 4)
         has_wf = covered["WS"].groupby(acc).transform("any") & covered["FL"].groupby(acc).transform("any")
@@ -2613,7 +2960,7 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         for p in ("EQ", "WS", "TO", "FL"):
             L[p + "CV2CVM"] = pd.Series("3", index=R.index).where(covered[p], "")
         for p in ("WS", "TO"):
-            L[p + "CV1DCUR"] = pd.Series(cur, index=R.index).where(covered[p], "")
+            L[p + "CV1DCUR"] = cur_s.where(covered[p], "")
     for col, fk in (S.get("loc_text_copy") or {}).items():           # text copied from an SOV field (e.g. USERTXT1 = construction text)
         if col in L and fk in W:
             src_t = W[fk][0] if isinstance(W[fk], list) else W[fk]
@@ -2649,6 +2996,7 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         "Year built (SOV)": yr_in.values, "Stories (SOV)": g("No of stories description").values,
         "Floor area (SOV)": g("FloorArea_Description").values, "Inception (SOV)": g("Incep_Description").values, "Expiry (SOV)": g("Exp_Description").values,
         "Building": b.values, "Contents": c.values, "BI": bi.values, "TIV": tiv.values, "% of TIV": tiv_pct.values, "Premium": prem.values,
+        "Currency (SOV)": g("Currency").values, "Currency": cur_s.values,
     })
     work["inc"], work["exp"] = inc.values, exp.values
     work["ST"], work["ZIP"], work["CTRY"] = statec.values, zipc.values, cntry.values
@@ -2734,6 +3082,8 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     add("Q36", suffix_miss & bool(dtab) if S["ded_mode"] == "column" else None)
     pol_prem, pol_tiv = prem.groupby(acc).transform("sum"), tiv.groupby(acc).transform("sum")        # a policy's premium against the total value of its locations
     add("Q37", (pol_tiv > 0) & (pol_prem > pol_tiv))
+    add("Q38", cur_unres)
+    add("Q39", None, count=0)
     qc = pd.DataFrame(qc_rows)
     work["Issues"] = flags.str.strip().values
 
@@ -2744,7 +3094,7 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     else:
         lob_s = g("LOB")
     acc_name_src = locname if S.get("acc_name_mode") == "first_locname" else g("ACCNTNAME")
-    acc_df, pol = build_acc(acc, inc, exp, acc_name_src, lob_s, prem, covered, S, project, cur)
+    acc_df, pol = build_acc(acc, inc, exp, acc_name_src, lob_s, prem, covered, S, project, cur, cur_s)
 
     # ---- 13. reconciliation -----------------------------------------------------------------------------------------
     reasons, reason_items = [], []
@@ -2752,6 +3102,13 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     def why(text, *scopes):                                  # scopes: which control-total measures this reason can explain a difference in
         reasons.append(text)
         reason_items.append((text, scopes))
+    for rr in rule_res:
+        if rr["note"]:
+            why(f"Row rule '{rr['rule']}' was not applied: {rr['note']}")
+        elif rr["rows"] and rr["action"] == "delete":
+            why(f"{rr['rows']} row(s) deleted by the row rule '{rr['rule']}'.", "rows")
+        elif rr["rows"]:
+            why(f"{rr['rows']} row(s) had {row_field_label(rr['field'])} set to '{rr['set_to']}' by the row rule '{rr['rule']}'.", *_RULE_SCOPE.get(rr["field"], ()))
     if n_user_excluded:
         why(f"{n_user_excluded} row(s) excluded by you (Excel rows {', '.join(str(x) for x in sorted(excl)[:12])}).", "rows")
     if n_tot:
@@ -2792,7 +3149,7 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         "SOV rows": n_sov, "Cleansed rows": n, "Row difference": n_sov - n,
         "SOV TIV (mapped value columns)": sov_tiv, "Cleansed TIV": tiv_total, "TIV difference": tiv_total - sov_tiv,
         "Prorated TIV": float(sum(dropped_vals.values())), "Prorated %": (float(sum(dropped_vals.values())) / tiv_total * 100) if tiv_total else 0.0,
-        "Blanket TIV": blanket_added, "Reasons": " ".join(reasons) or "No rows removed.", "Reason items": reason_items,
+        "Blanket TIV": blanket_added, "Reasons": " ".join(reasons) or "No rows removed.", "Reason items": reason_items, "Row rules": rule_res,
         "Policies": int(acc.nunique()), "Currency": cur, "Building": float(b.sum()), "Contents": float(c.sum()), "BI": float(bi.sum()),
         "Limits/deductibles from SOV": bool(("Deductible" in W and S["ded_mode"] == "column") or ("Limit" in W)), "Removed rows": removed,
     }
@@ -2832,8 +3189,9 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
             "n_nonmod_rows": int(nonmod.sum()), "total_rows": total_rows, "settings": S, "default_codes": bool(S["use_default_codes"])}
 
 
-def build_acc(acc, inc, exp, name_s, lob_s, prem, covered, S, project, cur):
-    df = pd.DataFrame({"acc": acc.values, "inc": inc.values, "exp": exp.values, "name": name_s.values, "lob": lob_s.values, "prem": prem.values})
+def build_acc(acc, inc, exp, name_s, lob_s, prem, covered, S, project, cur, cur_s=None):
+    df = pd.DataFrame({"acc": acc.values, "inc": inc.values, "exp": exp.values, "name": name_s.values, "lob": lob_s.values, "prem": prem.values,
+                       "cur": (cur_s.values if cur_s is not None else cur)})
     has_acc = (acc != "").values
     for p, _, _ in PERILS:
         df["cov_" + p] = covered[p].values
@@ -2843,7 +3201,7 @@ def build_acc(acc, inc, exp, name_s, lob_s, prem, covered, S, project, cur):
     df["lob_raw"] = df["lob"]
     gb = df.groupby("acc", sort=False)
     aggs = {"inc": ("inc", "first"), "exp": ("exp", "first"), "name": ("name", "first"), "lob": ("lob", "first"), "lob_raw": ("lob_raw", "first"),
-            "prem": ("prem", "sum" if S["premium_basis"] == "sum" else "first"), "locs": ("inc", "size")}
+            "prem": ("prem", "sum" if S["premium_basis"] == "sum" else "first"), "locs": ("inc", "size"), "cur": ("cur", "first")}
     for p, _, _ in PERILS:
         aggs["cov_" + p] = ("cov_" + p, "any")
     pol = gb.agg(**aggs).reset_index().rename(columns={"acc": "ACCNTNUM"})
@@ -2875,7 +3233,7 @@ def build_acc(acc, inc, exp, name_s, lob_s, prem, covered, S, project, cur):
         t["BLANLIMAMT"] = S["blanket_limit"]
         for c in ACC_ALL:
             if "CUR" in c:
-                t[c] = cur
+                t[c] = sub["cur"]                                      # the policy's currency (its first row's)
         for col, val in (S.get("acc_constants") or {}).items():
             if col in t.columns and str(val) != "":
                 t[col] = str(val)
@@ -3406,6 +3764,10 @@ def control_totals(res: dict, loc: pd.DataFrame, acc: pd.DataFrame, S: dict) -> 
     add("File rows", "ACC file - total rows", len(acc))
     for p, nm, _ in PERILS:
         add("Cover on the main rows", f"{nm} ({p}) - locations with value / TIV", int((tp[p] > 0).sum()), float(tp[p].sum()))
+    wk = res["work"]
+    if "Currency" in wk.columns and len(wk):
+        for ccy, g_ in wk.groupby("Currency"):
+            add("Currency", f"{ccy} - locations / TIV (values are not converted)", int(len(g_)), float(g_["TIV"].sum()))
     if "POLICYTYPE" in acc_main.columns:
         vc = acc_main["POLICYTYPE"].astype(str).value_counts()
         for p, nm, t in PERILS:
@@ -3535,7 +3897,7 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
           ("Assumptions", None, "head"),
           ("Duplicated locations (same policy and location number)", int(dup_loc_rows), "int"),
           ("Rows deleted by you (Excel rows)", _rows_text(rm["user"]), ""), ("Totals rows left out automatically (Excel rows)", _rows_text(rm["totals"]), ""),
-          ("Duplicate rows removed (Excel rows)", _rows_text(rm["dups"]), ""), ("Non-modellable rows removed and prorated (Excel rows)", _rows_text(rm["nonmod"]), ""),
+          ("Duplicate rows removed (Excel rows)", _rows_text(rm["dups"]), ""), ("Rows deleted by row rules (Excel rows)", _rows_text(rm.get("rules", [])), ""), ("Non-modellable rows removed and prorated (Excel rows)", _rows_text(rm["nonmod"]), ""),
           ("Manual corrections made in the app", len(res["edit_log"]), "int"), ("Warnings accepted", acc_txt, ""), ("Checks switched off for this account", off_txt, ""),
           ("Limits or deductibles used from the SOV", "Yes" if r["Limits/deductibles from SOV"] else "No", ""),
           ("Fixed value per location", f"{float(S['fixed_value']):,.0f}" if S["value_mode"] == "fixed" else "No - values from the SOV", ""),
@@ -3607,6 +3969,7 @@ SNAPSHOT_SCHEMA = 2
 KEEP_SNAPSHOTS = 25
 
 RULE_GROUPS = [
+    ("rows", "Row rules", "Delete a row, or change a value, when a test is true. Applied first, in the order listed - for example remove policies that are not PD, or set a negative premium to 0."),
     ("ident", "Identifiers & ACC file", "How policies and locations are numbered and named, and what is written to the ACC file."),
     ("values", "Values & premium", "Where a location's value comes from, the currency, and how premium is counted."),
     ("cover", "Perils & cover", "Which perils are modelled, and which are excluded for a location."),
@@ -3619,6 +3982,7 @@ RULE_GROUPS = [
     ("checks", "Checks & cleaning", "Checks that do not apply to this account, and blanks filled from the row above."),
 ]
 _KEYS_BY_GROUP = {
+    "rows": "row_rules",
     "ident": "locnum_mode locnum_prefix locname_mode locname_star_fallback acc_name_mode acc_usertxt1_lob acc_usertxt2_chars policynum_chars lob_rule userid1_from_extras userid1_max userid1_parts acc_constants cedant_name cedant_id blanket_limit",
     "values": "value_mode fixed_value limit_as_building value_zero_default currency bi_months premium_basis premium_abs",
     "cover": "peril_EQ peril_WS peril_TO peril_FL peril_FR blank_means_covered excl_tokens lob_perils uncovered_zeros",
@@ -3653,7 +4017,7 @@ _INT = "year_cap bi_months bldgs_min userid1_max acc_usertxt2_chars policynum_ch
 _FLOAT = "ded_fixed fixed_value value_zero_default".split()
 _TEXT = "currency country_default unknown_year default_con default_occ unknown_con unknown_occ locnum_prefix cedant_name cedant_id blanket_limit combined_ded copies_designcode file_loc file_acc".split()
 _SPECIAL = {"loc_constants": "kv", "acc_constants": "kv", "loc_text_copy": "kv", "ded_suffix_table": "kvnum", "excl_tokens": "list", "lob_perils": "lobperils",
-            "userid1_parts": "parts", "lob_rule": "lobrule", "skip_checks": "checks", "loc_blank_cols": "locmulti", "fill_down": "fieldmulti"}
+            "userid1_parts": "parts", "lob_rule": "lobrule", "skip_checks": "checks", "loc_blank_cols": "locmulti", "fill_down": "fieldmulti", "row_rules": "rowrules"}
 REG = {}
 for _g, _keys in GROUP_KEYS.items():
     for _k in _keys:
@@ -3711,6 +4075,9 @@ def content_diff(old: dict, new: dict) -> list:
     os_, ns = old.get("settings", {}), new.get("settings", {})
     for k in PROFILE_KEYS:
         a, b = os_.get(k, DEFAULTS[k]), ns.get(k, DEFAULTS[k])
+        if k == "row_rules":
+            out += _row_rule_diff(a, b)
+            continue
         if a != b:
             out.append(f"{SETTING_INFO.get(k, (k,))[0]}: {fmt_value(a)} -> {fmt_value(b)}")
     for kind, lab in (("con", "construction"), ("occ", "occupancy")):
@@ -3753,6 +4120,8 @@ def describe_rules(S: dict, cols: dict | None = None) -> list:
 
     def add(t, s):
         out.append((t, s))
+    for r_ in S.get("row_rules") or []:
+        add("Row rules", describe_row_rule(r_))
     add("Identifiers", f"Policies are identified by {c('ACCNTNUM')}.")
     ln = {"auto": f"taken from {c('LOCNUM')} (blanks numbered 1, 2, 3 within the policy)", "sequential": "numbered 1, 2, 3 within each policy", "global": "numbered 1, 2, 3 across the whole file", "policy": "the policy number"}[S["locnum_mode"]]
     add("Identifiers", f"Location number: {ln}" + (f", with the prefix {S['locnum_prefix']}." if S["locnum_prefix"] else "."))
@@ -3778,7 +4147,9 @@ def describe_rules(S: dict, cols: dict | None = None) -> list:
             add("Values", f"Where a row has no value, the limit ({ci('Limit')}) is used as the building value.")
         if float(S["value_zero_default"] or 0) > 0:
             add("Values", f"Where the value is zero, blank or text such as '-', {float(S['value_zero_default']):,.0f} is used.")
-    add("Values", f"Values are in {S['currency']}; business income carries a {S['bi_months']}-month period of indemnity.")
+    ccy = (f"Currency comes from {c('Currency')} (symbols and names such as $ or Pounds are understood) and is {S['currency']} where the SOV has none." if cols.get("Currency")
+           else f"Every value is in {S['currency']} (no currency column is mapped).")
+    add("Values", ccy + (" Currency columns on the LOC are left blank." if S["loc_currency_blank"] else " Every currency column on the LOC and ACC is filled.") + f" Business income carries a {S['bi_months']}-month period of indemnity.")
     add("Values", f"Premium ({ci('Premium')}) is " + ("added up over each policy's rows" if S["premium_basis"] == "sum" else "taken from the first row of each policy") + (", using absolute values." if S["premium_abs"] else "."))
     perils = [p for p, _, _ in PERILS if S[f"peril_{p}"]]
     add("Cover", "Perils modelled: " + (", ".join(perils) if perils else "none") + ".")
@@ -3804,7 +4175,7 @@ def describe_rules(S: dict, cols: dict | None = None) -> list:
         add("Building", f"Construction is matched from {c('Construction Description')} to an RMS code; " + (f"occupancy is looked up from the construction text." if S["occ_from_con"] else f"occupancy from {c('Occupancy Description')} to an ATC code.") + f" Anything unmatched gets {S['unknown_con']} / {S['unknown_occ']}.")
     add("Building", f"Year built ({ci('Yearbuilt description')}) is written as " + ("a 4-digit year" if S["year_format"] == "year" else "01/01/yyyy") + (f"; unknown becomes {S['unknown_year']}" if S["year_format"] == "year" else (f"; unknown becomes 01/01/(latest policy year - {S['unknown_year_offset']})" if S["unknown_year_offset"] else "; unknown becomes 01/01/9999")) + (f"; years above {S['year_cap']} are capped." if S["year_cap"] else "."))
     add("Building", ("A blank number of buildings stays 0." if int(S["bldgs_min"]) == 0 else "A blank or 0 number of buildings becomes 1."))
-    add("Address", ("Street, city and county are kept exactly as in the SOV." if S["address_clean"] == "light" else "Street, city and county are cleaned (accents and punctuation removed" + (", Suite / Unit / Floor words removed" if S["strip_unit_words"] else "") + ").") + (" US ZIP codes are made 5 digits." if S["zip5"] else ""))
+    add("Address", ("Street, city and county are kept exactly as in the SOV." if S["address_clean"] == "light" else "Street, city and county are cleaned (accents and punctuation removed" + (", Suite / Unit / Floor words removed" if S["strip_unit_words"] else "") + ").") + (" US ZIP codes are cut to 5 digits (77521-2291 becomes 77521)." if S["zip5"] else " ZIP codes are kept exactly as in the SOV."))
     add("Address", f"A blank country becomes {S['country_default']}." + (" Puerto Rico and the US Virgin Islands get their own country code." if S["fix_territories"] else "") + (" A city that starts with a number is left blank." if S["city_digit_blank"] else ""))
     add("Dates", "Dates in the SOV are read " + ("day first (dd/mm/yyyy)" if S["dayfirst"] else "month first (mm/dd/yyyy)") + f" and written as {_CHOICES['date_out'].get(S['date_out'], S['date_out'])}." + (f" A blank expiry is inception + {S['exp_default_days']} days." if S["exp_default_days"] else ""))
     if S["loc_constants"]:
@@ -3857,7 +4228,7 @@ def build_snapshot(S: dict, mapping: dict, map_src: dict, samples: dict, res: di
         "columns": cols,
         "assumptions": {k: copy.deepcopy(S[k]) for k in PROFILE_KEYS},
         "codes": codes,
-        "run": {**{k: S[k] for k in PER_ACCOUNT_KEYS}, "corrections": corr, "accepted_warnings": dict(ack or {})},
+        "run": {**{k: S[k] for k in PER_ACCOUNT_KEYS}, "corrections": corr, "accepted_warnings": dict(ack or {}), "row_rules_applied": res.get("recon", {}).get("Row rules", [])},
         "description": describe_rules(S, _cols_by_field(cols)),
     }
     if outputs:
@@ -4724,6 +5095,29 @@ def create_from_screen(key):
         st.rerun()
 
 
+def builtin_update_panel(name, key):
+    """A saved copy of a built-in account lacks rules the app now ships: say so, once, and let the user choose. Nothing is changed silently."""
+    ss = st.session_state
+    lib = ss.lib
+    diff = lib.builtin_update_pending(name)
+    if not diff:
+        return
+    up = BUILTIN_UPDATES[name]
+    banner(f"<b>{name} has new built-in rules (app {up['rev']}).</b> {up['text']} Your saved copy of {name} does not have them yet, and nothing has been changed.", "warn")
+    c1, c2, c3 = st.columns([2, 1.4, 4])
+    if c1.button(f"Apply the new rules to {name}", key=f"bu_apply_{key}", type="primary"):
+        lib.resolve_builtin_update(name, True)
+        if ss.S.get("profile") == name:
+            use_profile(name)
+        ss.profile_ver += 1
+        flash(f"Applied the new built-in rules to {name}. They are saved as changes to its working copy and become the next version when you download.")
+        st.rerun()
+    if c2.button("Keep my rules", key=f"bu_keep_{key}"):
+        lib.resolve_builtin_update(name, False)
+        flash(f"Kept your rules for {name}. You will not be asked again.")
+        st.rerun()
+
+
 def rules_bar():
     """Top of Review: which rules are in force, that they save themselves, and what has changed since the last version."""
     ss = st.session_state
@@ -4740,6 +5134,7 @@ def rules_bar():
     p = lib.get_profile(name)
     dirty = lib.is_dirty(name)
     v = p["version"]
+    builtin_update_panel(name, "rb")
     st.markdown(f'<div class="acctbar"><span class="n">Rules: {name}</span> &nbsp;·&nbsp; version v{v} &nbsp;·&nbsp; ' +
                 (f'<b>changes saved automatically</b> &nbsp;·&nbsp; v{v + 1} is created when you download' if dirty else 'no changes since this version') + '</div>', unsafe_allow_html=True)
     if dirty:
@@ -4900,6 +5295,15 @@ def render_assumption(ctx, target, k, S, frozen, src_cols):
         yes = c2.text_input("then the line of business is", value=lr.get("yes", ""), key=key + "_y")
         no = c2.text_input("otherwise it is", value=lr.get("no", ""), key=key + "_n")
         return {"field": f, "values": [x.strip() for x in vals.split(",") if x.strip()], "yes": yes, "no": no} if f != "(none)" else {}
+    if kind == "rowrules":
+        ed = st.data_editor(row_rules_to_df(v), num_rows="dynamic", hide_index=True, key=key, **STRETCH, column_config={
+            "Rule name": st.column_config.TextColumn("Rule name", help="Optional - a name is made up from the rule if you leave it blank."),
+            "Field": st.column_config.SelectboxColumn("Field", options=ROW_FIELD_OPTIONS, required=True, width="large"),
+            "When": st.column_config.SelectboxColumn("When", options=list(ROW_RULE_TESTS.values()), required=True, width="medium"),
+            "Value": st.column_config.TextColumn("Value", help="Not needed for 'is blank' / 'is not blank'. Not case sensitive."),
+            "Then": st.column_config.SelectboxColumn("Then", options=list(ROW_RULE_ACTIONS.values()), required=True, width="medium"),
+            "Set to": st.column_config.TextColumn("Set to", help="Only for 'Set the field to'. Leave empty to clear the value.")})
+        return row_rules_from_df(ed)
     raise ValueError(k)
 
 
@@ -4932,11 +5336,30 @@ def assumptions_panel(ctx="rv", account=None):
         n_ch = sum(1 for k in keys if frozen is not None and S[k] != frozen.get(k, DEFAULTS[k]))
         with st.expander(gtitle, expanded=bool(q)):
             st.caption(gdesc + (f"  ·  {n_ch} changed since the last version" if n_ch else ""))
+            if gid == "rows":
+                pc1, pc2 = st.columns([4, 1.4], vertical_alignment="bottom")
+                pick = pc1.selectbox("Add a common rule", list(ROW_RULE_PRESETS), key=f"preset_{ctx}_{target}")
+                if pc2.button("Add this rule", key=f"preset_go_{ctx}_{target}", **STRETCH):
+                    have = [normalize_rule(x) for x in (S.get("row_rules") or [])]
+                    rule = ROW_RULE_PRESETS[pick]
+                    if rule in have:
+                        flash("That rule is already in the list.", "warn")
+                    else:
+                        if on_session:
+                            ss.S["row_rules"] = have + [rule]
+                        else:
+                            lib.working_update(target, settings={**S, "row_rules": have + [rule]})
+                        ss.profile_ver += 1
+                        flash(f"Added the rule '{rule['name']}'" + (f" and saved it to {target}." if saved else " - this SOV has no account yet, so it applies to this session only."))
+                    st.rerun()
             with st.form(f"as_form_{ctx}_{target}_{gid}"):
                 vals = {k: render_assumption(ctx, target, k, S, frozen, src_cols) for k in keys}
                 go = st.form_submit_button("Apply and save" if saved else "Apply", type="primary")
             if go:
                 changes = {k: v for k, v in vals.items() if v != S[k]}
+                bad = validate_row_rules(changes["row_rules"]) if "row_rules" in changes else []
+                if bad:
+                    changes.pop("row_rules")                                  # a rule that cannot work is never saved
                 if changes:
                     if on_session:
                         ss.S.update(changes)
@@ -4944,7 +5367,9 @@ def assumptions_panel(ctx="rv", account=None):
                         lib.working_update(target, settings={**S, **changes})
                     ss.profile_ver += 1
                     flash(f"Applied {len(changes)} change(s): " + ", ".join(SETTING_INFO[k][0] for k in list(changes)[:6]) + (" ..." if len(changes) > 6 else "") +
-                          (f". Saved to {target}." if saved else ". Not saved - this SOV has no account yet."))
+                          (f". Saved to {target}." if saved else ". Not saved - this SOV has no account yet.") + ((" The row rules were NOT saved: " + "; ".join(bad[:4])) if bad else ""), "warn" if bad else "ok")
+                elif bad:
+                    flash("The row rules were not saved: " + "; ".join(bad[:4]), "warn")
                 else:
                     flash("Nothing changed.", "warn")
                 st.rerun()
@@ -5306,6 +5731,11 @@ def page_review():
         else:
             c1.markdown(f'<div class="banner warn">Excel row(s) <b>{rows_txt}</b> look like totals and are included. This double counts the TIV.</div>', unsafe_allow_html=True)
             c2.button("Leave out", key="drop_tot", type="primary", on_click=lambda: ss.S.update({"auto_totals": True}), **STRETCH)
+    for rr in res["recon"].get("Row rules", []):                          # what each row rule did, visible without opening anything
+        if rr["note"]:
+            banner(f"Row rule <b>{rr['rule']}</b> was skipped: {rr['note']}", "warn")
+        elif rr["rows"]:
+            banner(f"<b>{rr['rows']:,}</b> row(s) {'deleted' if rr['action'] == 'delete' else 'changed'} by the row rule <b>{rr['rule']}</b> (Excel rows {', '.join(str(x) for x in rr['excel_rows'][:8])}{' ...' if rr['rows'] > 8 else ''}).", "info")
     if miss:
         banner("Still needed before the files are usable: " + ", ".join(miss) + ". Map them in Columns.", "bad")
     elif fails:
@@ -5356,6 +5786,12 @@ def run_action(cid, act, res, ids, code=None):
         ss.S.update(act["set"])
     elif k == "fill_down":
         ss.S["fill_down"] = sorted(set(ss.S.get("fill_down") or []) | set(act["fields"]))
+    elif k == "add_rule":                                      # saved with the account: the rule is applied on every SOV from now on
+        have = [normalize_rule(x) for x in (ss.S.get("row_rules") or [])]
+        rule = normalize_rule(act["rule"])
+        if rule not in have:
+            have.append(rule)
+        ss.S["row_rules"] = have
     elif k == "exclude":
         ss.S["exclude_rows"] = ", ".join(str(x) for x in sorted(parse_row_list(ss.S.get("exclude_rows", "")) | set(_row_nos(res, ids))))
     elif k == "set_field":
@@ -5453,6 +5889,18 @@ def issue_panel(cid, res):
     qrow = res["qc"][res["qc"]["ID"] == cid].iloc[0]
     ids = res["issues"].get(cid, [])
     st.markdown(f'<div class="fixcard"><h4>{name}<span class="pill {sev}">{sev}</span></h4><div><b>{int(qrow["Rows"]):,}</b> row(s) affected &nbsp;·&nbsp; {cid}</div></div>', unsafe_allow_html=True)
+    if sev != "Critical":
+        a1, a2 = st.columns([1.6, 3], vertical_alignment="center")
+        ack_note = a2.text_input("Note", key=f"ack_note_{cid}", placeholder="Optional note, e.g. confirmed with the broker", label_visibility="collapsed")
+        if a1.button("✓ Accept this warning", key=f"ack_{cid}", type="primary", **STRETCH, help="The data is right as it is. It stops counting against the account and is recorded in the review workbook and the Rules file."):
+            ss.ack[cid] = ack_note.strip() or "accepted"
+            nxt = (ss.get("fix_next") or {}).get(cid)
+            if nxt:
+                ss.fix_cid = nxt                                # on to the next issue
+            flash(f"Accepted {cid}." + (" Next issue." if nxt else ""))
+            st.rerun()
+    else:
+        st.markdown('<p class="note">A critical check has to be fixed (or you export anyway, accepting the risk) - it cannot be accepted.</p>', unsafe_allow_html=True)
     st.markdown(f"**What it means.** {what}")
     st.markdown(f"**How to fix.** {how}")
     if actions:
@@ -5470,7 +5918,7 @@ def issue_panel(cid, res):
             elif k == "goto":
                 st.button(act["label"], key=f"act_{cid}_{i}", on_click=goto, args=(act["page"],))
             else:
-                label = act["label"] + (f"  ({len(ids):,} rows)" if k in ("exclude", "set_field", "expiry_plus_1y", "premium_once") else "")
+                label = act["label"] + (f"  ({len(ids):,} rows)" if k in ("exclude", "set_field", "expiry_plus_1y", "premium_once", "add_rule") else "")
                 if st.button(label, key=f"act_{cid}_{i}", type="primary" if i == 0 else "secondary"):
                     run_action(cid, act, res, ids)
                     flash(f"Done: {act['label'].lower()}. The checks have been re-run.")
@@ -5478,15 +5926,9 @@ def issue_panel(cid, res):
     if fields and ids:
         _edit_table(cid, res, ids, fields)
     if sev != "Critical":
-        with st.expander("Accept this warning"):
-            st.markdown('<p class="note">If the data is right as it is, accept the warning. It stops counting against the account and is recorded, with your note, in the review workbook.</p>', unsafe_allow_html=True)
-            note = st.text_input("Why is this fine?", key=f"ack_note_{cid}", placeholder="e.g. Confirmed with the broker")
-            c1, c2 = st.columns(2)
-            if c1.button("Accept", key=f"ack_{cid}"):
-                ss.ack[cid] = note.strip() or "accepted"
-                flash(f"Accepted {cid}.")
-                st.rerun()
-            if c2.button(f"Switch {cid} off for {ss.S['profile']}", key=f"off_{cid}", help="For checks that never apply to this account. It is saved with the account's rules."):
+        with st.expander("More: this check never applies to the account"):
+            st.markdown('<p class="note">Switch the check off for the whole account. It is saved with the account\'s rules and is listed in the Rules file.</p>', unsafe_allow_html=True)
+            if st.button(f"Switch {cid} off for {ss.S['profile']}", key=f"off_{cid}"):
                 ss.S["skip_checks"] = sorted(set(ss.S.get("skip_checks") or []) | {cid})
                 flash(f"{cid} is switched off for {ss.S['profile']}" + (" and saved with its rules." if real_account() else " for this session."))
                 st.rerun()
@@ -5530,6 +5972,7 @@ def fix_tab(res):
     order = {"Critical": 0, "Warning": 1, "Info": 2}
     open_ = open_.assign(_o=open_["Severity"].map(order)).sort_values(["_o", "ID"])
     options = open_["ID"].tolist()
+    ss["fix_next"] = {c: (options[i + 1] if i + 1 < len(options) else (options[i - 1] if i else None)) for i, c in enumerate(options)}
     if not options:
         banner("<b>Nothing left to fix.</b> Every critical check passes and every warning is fixed or accepted.", "good")
     else:
@@ -5895,6 +6338,7 @@ def page_rules():
               ("Columns", f"{len(p['columns'])}", f"{n_cols} mapped, {len(p['columns']) - n_cols} not used", ""),
               ("Assumptions", f"{len(PROFILE_KEYS)}", f"{sum(1 for k in PROFILE_KEYS if eff[k] != DEFAULTS[k])} differ from the app's defaults", ""),
               ("Codes", f"{n_codes}", "construction / occupancy / roof", "")])
+        builtin_update_panel(sel, "rl")
         c1, c2, c3, c4 = st.columns([1.7, 1.7, 1.4, 1.6])
         if ss.raw is not None:
             c1.button("Use for this SOV", key="acct_use", type="primary", disabled=(ss.S.get("profile") == sel), on_click=lambda: (use_profile(sel), ss.update({"profile_locked": True}), flash(f"Applied '{sel}' to this SOV.")), **STRETCH)
@@ -6044,7 +6488,7 @@ def page_instructions():
         st.markdown("""
 An **account** is its **rules** - three things, all explicit:
 - **Mapping** - for every SOV column, the field it feeds (or "not used").
-- **Assumptions** - every setting (76 of them), grouped by what they do. Each shows its meaning and the app's default. They are stored in full, so a later change to an app default can never alter an old account.
+- **Assumptions** - every setting (77 of them), grouped by what they do. Each shows its meaning and the app's default. They are stored in full, so a later change to an app default can never alter an old account.
 - **Codes** - the construction, occupancy and roof code chosen for a description.
 
 **Saved as you go.** A mapping row, a code choice or an assumption group saves to the account the moment you apply it. The account then has a *working copy* ahead of its last version: the rules bar says "version v4 - changes saved automatically" and lists what changed, and **&#9670;** marks each changed assumption.
@@ -6120,6 +6564,18 @@ Your SOV, corrections and accepted warnings are only in this browser session; th
 **Can I upload an Excel binary workbook?** Yes - .xlsb works like .xlsx.
 
 **The workbook is large / slow.** The review workbook holds every row of the final LOC and ACC, so an APD-size LOC (160,000 rows) gives a workbook of about 50-70 MB that takes 20-30 seconds to build. Untick *Include the final LOC and ACC in the review workbook* on Export for a small one; the ZIP always has the full files.
+
+**How do I delete rows automatically (row rules)?** Open Review > Assumptions > *Row rules*. A rule says: *where [field] [test] [value], delete the row* - or *set the field to* a value. Pick a common one from *Add a common rule*, or write your own in the table. Rules run first, in the order listed, and are saved with the account. *Policy suffix* is the text after the second hyphen of the policy number (PD5 in CIC1006608-00-PD5). The rows removed, their Excel row numbers and why the totals differ from the SOV are shown in the reconciliation, the control totals, the review workbook and the Rules file. A rule that cannot run (for example its field is not mapped) is skipped and says so.
+
+**Avant: how are non-PD policies removed?** The built-in Avant account has the row rule *Remove non-PD policies*: any row whose policy suffix does not start with PD is deleted (CIC1006608-00-PD5 and CIC1003197-04-PD1-NY stay; -NT, -EX, -MI and policies with no suffix go). If you saved Avant before 2.7.0 the Rules page offers the new built-in rules with one button, and changes nothing until you press it.
+
+**ZIP codes: 77521-2291 should be 77521.** The assumption *ZIP codes cut to 5 digits* does this for US ZIP codes (it also reads 775212291 and 77521 2291, and pads 2108 to 02108). It is on by default and on for Avant. If the ZIP check (Q14) still flags rows, press its one-click fix.
+
+**Negative premium (check Q27).** A negative premium is usually a cancellation. Press *Set negative premiums to 0* or *Delete rows with a negative premium*: the choice is saved as a row rule with the account, applied every time, and the control totals explain the difference from the SOV.
+
+**Currency.** Map a SOV column to the field *Currency* (headers such as Currency or CCY are found automatically). Codes, symbols and names ($, GBP, Pounds, EUR) are understood. It fills every currency column of the LOC and the ACC; rows with no currency use the account's *Currency when the SOV has none*. Values are not converted. The Working sheet and the control totals show the currency, and check Q38 flags one it cannot read.
+
+**How do I accept a warning?** Press *Accept this warning* at the top of the issue (type a note beside it if you like). It is recorded and the next issue opens.
 
 **What does the geocoder do?** It is optional - RMS geocodes addresses itself on import. It is untested against your RMS tenant; use *Test one address* first.
 
