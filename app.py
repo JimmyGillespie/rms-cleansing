@@ -42,9 +42,20 @@ import streamlit as st
 # Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
 # The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
 # ----------------------------------------------------------------------------------------------------------------------
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.7.1"
 APP_DATE = "2026-12-02"
 CHANGELOG = [
+    ("2.7.1", "2026-12-02", [
+        "Dates: there were two date settings and the wrong-sounding one looked like the right one. 'Dates are day first' only changes how the app READS dates typed as text in the SOV; it never changed the files. "
+        "The files are written in the format of 'Date format in the files', which stayed mm/dd/yyyy, so ticking the first one gave US dates. Now: the file setting is named clearly (dd/mm/yyyy (UK), mm/dd/yyyy (US), yyyy-mm-dd), "
+        "the reading setting says what it is for, and the Dates group shows a live example from your own SOV (for example 2026-01-09 written as 09/01/2026), warns when the two disagree and has a one-click 'Write UK dates' button.",
+        "DOL now writes UK dates (dd/mm/yyyy) in the LOC and ACC. A DOL you saved earlier keeps its rules; the Rules page offers the change with one button (nothing is changed silently). Replays of older Rules files still reproduce byte for byte.",
+        "The Working sheet of the review workbook shows dates in the account's date format as well (it showed yyyy-mm-dd).",
+        "Fixed: after the rules changed underneath an open assumptions group (apply a built-in update, a one-click fix, discard, restore) the group could keep showing the OLD value in a dropdown while the rules already had the new one - "
+        "and pressing 'Apply and save' there would have put the old value back. Those fields now start from the new values.",
+        "Fixed: the DOL report (and any workbook produced by a reporting tool that does not record the size of its sheets) was opened on its Cover Page - 4 rows - instead of the data sheet. The app now measures such sheets by reading them, "
+        "and no longer prefers sheets called Cover, Notes, Readme, Summary and the like. The sheet list shows the real row counts.",
+    ]),
     ("2.7.0", "2026-12-02", [
         "Row rules (new group of assumptions, saved with the account): delete a row, or change a value, when a test is true. Fields: any mapped field, plus 'Policy suffix' (the text after the second hyphen, e.g. PD5 in CIC1006608-00-PD5). "
         "Tests: equals, contains, starts / ends with, is blank, matches a pattern, less / more than, and their opposites. They run first, in the order listed. The counts, the Excel rows and the reason appear in the reconciliation, the control totals, "
@@ -300,7 +311,8 @@ PROJECT_DEFAULTS = {"name": "", "period": "", "lob": "", "prepared_by": "", "che
 # label and plain-English meaning of every assumption (used by the Accounts page and the mapping file)
 SETTING_INFO = {
     "currency": ("Currency when the SOV has none", "Written in every currency column unless a Currency column is mapped (symbols and names such as $ or Pounds are understood)."), "country_default": ("Country when blank", "ISO2 country used when the SOV has none."),
-    "dayfirst": ("Dates are day first", "Read text dates as dd/mm/yyyy (UK) instead of mm/dd/yyyy."), "date_out": ("Date format in the files", "Python date format."),
+    "dayfirst": ("Read SOV text dates day first (dd/mm/yyyy)", "Only for dates typed as TEXT in the SOV, such as 03/04/2026 (is that 3 April or 4 March?). Real Excel dates are never ambiguous. This does NOT change the format of the files - use 'Date format in the files' for that."),
+    "date_out": ("Date format in the files", "How every date in the LOC and ACC (and the Working sheet) is written: dd/mm/yyyy (UK), mm/dd/yyyy (US) or yyyy-mm-dd."),
     "year_format": ("Year built written as", "'year' = 4-digit year, 'legacy' = 01/01/yyyy."), "unknown_year": ("Unknown year written as", "Used when year format is 'year'."),
     "year_cap": ("Cap year built at", "0 = no cap."), "strip_unit_words": ("Remove Suite / Unit / Floor words", "Only when address text is cleaned."),
     "address_clean": ("Address text", "'full' removes punctuation, 'light' keeps the text as it is."), "zip5": ("ZIP codes cut to 5 digits", "US ZIP codes: 77521-2291 becomes 77521, and 2108 becomes 02108. Off = kept exactly as in the SOV."),
@@ -530,14 +542,14 @@ BUILTIN_PROFILES = {
                          "loc_constants": {**_AUTO_COMMON["loc_constants"], "EQSLINS": "1"}}},
     "DOL": {"description": "Dealers Open Lots (garage / dealer physical damage). One location per lot, value = the SOV limit in every peril, deductible = the last number of 'x/y', "
                            "cover from the Y/N exclusion columns, construction 44 / occupancy 0, location number = 1, 2, 3 across the file, location and account name = the insured name, "
-                           "USERID1 = office_product_agent, DESIGNCODE 1 on the main rows of accounts with wind and flood and 0 on the copies, SS copies for policies with flood cover, FF copies for all.",
+                           "USERID1 = office_product_agent, dates dd/mm/yyyy (UK), DESIGNCODE 1 on the main rows of accounts with wind and flood and 0 on the copies, SS copies for policies with flood cover, FF copies for all.",
             "lob": "ComAuto_Programs", "columns": _DOL_COLS,
             "settings": {**_AUTO_COMMON, "limit_as_building": True, "ded_mode": "column", "locnum_mode": "global", "locname_mode": "insured", "designcode_mode": "wind_flood_policy",
                          "uncovered_zeros": True, "premium_abs": True, "acc_name_mode": "insured", "ss_scope": "flood_policies", "export_layout": "dol",
                          "acc_constants": {"USERDEF2": "AUI", "USERTXT1": "ASP_OpenLots"}, "skip_checks": ["Q35"],
                          "loc_constants": {**_AUTO_COMMON["loc_constants"]},
                          "userid1_parts": [{"col": "Uw Ofc"}, {"col": "Product Type"}, {"col": "Agt Group Name", "first_word": True}],
-                         "file_loc": "LOC_{name}_FINAL.{ext}", "file_acc": "ACC_{name}_FINAL.{ext}"}},
+                         "date_out": "%d/%m/%Y", "file_loc": "LOC_{name}_FINAL.{ext}", "file_acc": "ACC_{name}_FINAL.{ext}"}},
     "Affordable Homes": {"description": "Affordable Homes (property programs). Built from your 202603 workbook and final files: values are building / contents / time element, earthquake and flood only for IM policies, "
                                         "wind and tornado where the wind column says included, fire always; construction text gives the RMS class (Frame 1, Masonry 2, mobile home and N/A 5A) and the occupancy; "
                                         "location number AUI + sequence; expiry = inception + 365 days; dd/mm/yyyy dates; 143-column LOC and 31-column ACC layouts. "
@@ -576,7 +588,10 @@ BUILTIN_PROFILES = {
 # What changed in a built-in account since the app last shipped it. A SAVED copy of the account is never changed silently: the Rules page offers these once, with a button.
 BUILTIN_UPDATES = {"Avant": {"rev": "2.7.0", "settings": {"zip5": True, "loc_currency_blank": False, "row_rules": [RULE_NONPD]},
                              "text": "ZIP codes cut to 5 digits (77521-2291 becomes 77521), every currency column filled, and a row rule that removes policies whose suffix is not PD (physical damage).",
-                             "note": "Built-in Avant rules updated in 2.7.0"}}
+                             "note": "Built-in Avant rules updated in 2.7.0"},
+                   "DOL": {"rev": "2.7.1", "settings": {"date_out": "%d/%m/%Y"},
+                           "text": "Dates in the LOC and ACC are written dd/mm/yyyy (UK) instead of mm/dd/yyyy.",
+                           "note": "Built-in DOL rules updated in 2.7.1: UK dates"}}
 
 
 def new_profile(name: str, spec: dict | None = None, builtin: bool = False) -> dict:
@@ -3902,7 +3917,7 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
           ("Limits or deductibles used from the SOV", "Yes" if r["Limits/deductibles from SOV"] else "No", ""),
           ("Fixed value per location", f"{float(S['fixed_value']):,.0f}" if S["value_mode"] == "fixed" else "No - values from the SOV", ""),
           ("Perils", ", ".join(p for p, _, _ in PERILS if S[f"peril_{p}"]), ""), ("Blank exclusion flag means", "covered" if S["blank_means_covered"] else "excluded", ""),
-          ("BI period of indemnity (months)", S["bi_months"], ""), ("Dates in the SOV", "Day first" if S["dayfirst"] else "Month first", ""),
+          ("BI period of indemnity (months)", S["bi_months"], ""), ("Text dates in the SOV are read", "Day first" if S["dayfirst"] else "Month first", ""), ("Dates written in the files", _CHOICES["date_out"].get(S["date_out"], S["date_out"]), ""),
           ("Year built written as", ("4-digit year" if S["year_format"] == "year" else "01/01/yyyy") + (f", capped at {S['year_cap']}" if S["year_cap"] else ""), ""),
           ("Location number", {"auto": "SOV's", "sequential": "1,2,3 within each policy", "global": "1,2,3 across the file", "policy": "the policy number"}[S["locnum_mode"]], ""),
           ("Country when blank", S["country_default"], ""), ("Storm surge / fire following copies", ("Yes (storm surge: " + ("flood policies only" if S["ss_scope"] == "flood_policies" else "all policies") + ")") if S["ss_ff"] else "No", ""),
@@ -3924,8 +3939,12 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
         sheets.append(sheet_from_df("Contract (ACC)", acc, numeric_cols=_numeric_cols(acc)))
         sheets.append(sheet_from_df("Location (LOC)", loc, numeric_cols=_numeric_cols(loc)))
     work = res["work"].copy().drop(columns=["_id"])
+    dfmt = S.get("date_out", "%m/%d/%Y")                                   # the Working sheet shows dates the way the files do
     for c in ("inc", "exp"):
-        work[c] = work[c].dt.strftime("%Y-%m-%d").fillna("")
+        work[c] = work[c].dt.strftime(dfmt).fillna("")
+    for c in ("Inception (SOV)", "Expiry (SOV)"):
+        if c in work.columns:
+            work[c] = work[c].map(lambda x: pd.Timestamp(str(x)[:10]).strftime(dfmt) if re.fullmatch(r"\d{4}-\d{2}-\d{2}( 00:00:00)?", str(x)) else x)
     sheets.append(sheet_from_df("Working", work))
     qc = res["qc"].copy()
     qc["Accepted"] = qc["ID"].map(lambda i: ("Yes - " + accepted[i]) if i in accepted else "")
@@ -4009,7 +4028,7 @@ _CHOICES = {
     "premium_basis": {"sum": "Add up the location premiums", "first": "Take the first row of each policy"},
     "year_format": {"year": "4-digit year (RMS import)", "legacy": "01/01/yyyy (legacy)"},
     "address_clean": {"full": "Clean it (remove punctuation)", "light": "Keep it as it is"},
-    "date_out": {"%m/%d/%Y": "mm/dd/yyyy", "%d/%m/%Y": "dd/mm/yyyy", "%Y-%m-%d": "yyyy-mm-dd"},
+    "date_out": {"%d/%m/%Y": "dd/mm/yyyy (UK)", "%m/%d/%Y": "mm/dd/yyyy (US)", "%Y-%m-%d": "yyyy-mm-dd (ISO)"},
     "eqslins_mode": {"constant": "From the fixed LOC columns", "occ_residential": "0 when the occupancy is residential (1), else 1"},
 }
 _BOOL = "dayfirst strip_unit_words zip5 peril_EQ peril_WS peril_TO peril_FL peril_FR blank_means_covered uncovered_zeros limit_as_building use_default_codes premium_abs userid1_from_extras fix_territories ss_ff occ_from_con acc_usertxt1_lob cv_extras locname_star_fallback city_digit_blank loc_currency_blank omit_cv23 copies_sitelim_zero".split()
@@ -4177,7 +4196,7 @@ def describe_rules(S: dict, cols: dict | None = None) -> list:
     add("Building", ("A blank number of buildings stays 0." if int(S["bldgs_min"]) == 0 else "A blank or 0 number of buildings becomes 1."))
     add("Address", ("Street, city and county are kept exactly as in the SOV." if S["address_clean"] == "light" else "Street, city and county are cleaned (accents and punctuation removed" + (", Suite / Unit / Floor words removed" if S["strip_unit_words"] else "") + ").") + (" US ZIP codes are cut to 5 digits (77521-2291 becomes 77521)." if S["zip5"] else " ZIP codes are kept exactly as in the SOV."))
     add("Address", f"A blank country becomes {S['country_default']}." + (" Puerto Rico and the US Virgin Islands get their own country code." if S["fix_territories"] else "") + (" A city that starts with a number is left blank." if S["city_digit_blank"] else ""))
-    add("Dates", "Dates in the SOV are read " + ("day first (dd/mm/yyyy)" if S["dayfirst"] else "month first (mm/dd/yyyy)") + f" and written as {_CHOICES['date_out'].get(S['date_out'], S['date_out'])}." + (f" A blank expiry is inception + {S['exp_default_days']} days." if S["exp_default_days"] else ""))
+    add("Dates", "Dates typed as text in the SOV are read " + ("day first (dd/mm/yyyy)" if S["dayfirst"] else "month first (mm/dd/yyyy)") + " (real Excel dates are never ambiguous); every date in the files is written as " + f"{_CHOICES['date_out'].get(S['date_out'], S['date_out'])}." + (f" A blank expiry is inception + {S['exp_default_days']} days." if S["exp_default_days"] else ""))
     if S["loc_constants"]:
         add("LOC columns", "Fixed LOC columns (used where the SOV is blank): " + ", ".join(f"{k} = {v}" for k, v in S["loc_constants"].items()) + ".")
     if S["loc_text_copy"]:
@@ -4902,7 +4921,20 @@ def _sheet_dims(data, name=""):
     try:
         from openpyxl import load_workbook
         wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-        return {s: (wb[s].max_row or 0, wb[s].max_column or 0) for s in wb.sheetnames}
+        out = {}
+        for sh in wb.sheetnames:
+            ws = wb[sh]
+            r, c = ws.max_row or 0, ws.max_column or 0
+            if not r or not c:                          # reports made by other tools often do not record the size of a sheet: measure it by reading (capped)
+                r = c = 0
+                for i, row in enumerate(ws.iter_rows(values_only=True), 1):
+                    cells = [j for j, v in enumerate(row, 1) if v not in (None, "")]
+                    if cells:
+                        r, c = i, max(c, max(cells))
+                    if i >= 30000:
+                        break
+            out[sh] = (r, c)
+        return out
     except Exception:
         return {}
 
@@ -4923,7 +4955,9 @@ def load_file(data: bytes, name: str, fid: str):
     guess = sheets[0]
     if dims:
         pri = [s for s in sheets if "sov" in s.lower() or "source" in s.lower()]
-        guess = pri[0] if pri else max(sheets, key=lambda s: dims.get(s, (0, 0))[0] * dims.get(s, (0, 0))[1])
+        front = re.compile(r"\b(cover|read ?me|notes?|instructions?|summary|index|contents|about|legend|parameters?)\b", re.I)      # sheets that introduce a report rather than hold the data
+        pool = [s for s in sheets if not front.search(s)] or sheets
+        guess = pri[0] if pri else max(pool, key=lambda s: dims.get(s, (0, 0))[0] * dims.get(s, (0, 0))[1])
     ss.sheet_sel, ss.header_override = [guess], 0
     ss.edits, ss.ack, ss.logged = {}, {}, set()
     read_selected()
@@ -5233,7 +5267,7 @@ def render_assumption(ctx, target, k, S, frozen, src_cols):
     grp, kind, ch = REG[k]
     v = S[k]
     mark = "  ◆" if (frozen is not None and v != frozen.get(k, DEFAULTS[k])) else ""
-    key = f"asw_{ctx}_{target}_{k}"          # stable key: the panel drops these states itself whenever the rules underneath change
+    key = f"asw_{ctx}_{target}_{st.session_state.get('astok_' + ctx, '')}_{k}"          # the key carries a fingerprint of the rules: when they change underneath (apply, fix, discard, restore, update) these are NEW widgets and start from the new values
     hp = ((help_ + " ") if help_ else "") + f"App default: {fmt_value(DEFAULTS[k])}."
     if kind == "bool":
         return st.checkbox(label + mark, value=bool(v), key=key, help=hp)
@@ -5307,6 +5341,45 @@ def render_assumption(ctx, target, k, S, frozen, src_cols):
     raise ValueError(k)
 
 
+_AMBIG_DATE = re.compile(r"^\s*(\d{1,2})[/.-](\d{1,2})[/.-]\d{2,4}\s*$")
+
+
+def date_panel(S, target, saved, on_session, ctx):
+    """Inside the Dates group: what a date looks like in the files, a warning when the two date settings disagree, and a one-click UK button."""
+    ss = st.session_state
+    lib = ss.lib
+    sample, ambiguous = pd.Timestamp(2026, 1, 9), 0
+    if on_session and ss.get("res") is not None and len(ss.res["work"]):
+        w = ss.res["work"]
+        ok = w["inc"].dropna()
+        if len(ok):
+            sample = ok.iloc[0]
+        for c in ("Inception (SOV)", "Expiry (SOV)"):
+            if c in w.columns:
+                for v in w[c].drop_duplicates().head(500):
+                    m = _AMBIG_DATE.match(str(v))
+                    if m and int(m.group(1)) <= 12 and int(m.group(2)) <= 12 and m.group(1) != m.group(2):
+                        ambiguous += 1
+    fmt = S.get("date_out", "%m/%d/%Y")
+    st.markdown(f"**Example:** the date {sample.strftime('%Y-%m-%d')} is written in the files as **{sample.strftime(fmt)}** ({_CHOICES['date_out'].get(fmt, fmt)}).")
+    if S.get("dayfirst") and fmt == "%m/%d/%Y":
+        st.warning("You are reading SOV text dates day first, but the files are written month first (mm/dd/yyyy). 'Read SOV text dates day first' only affects reading - it does not change the files. "
+                   "For UK dates in the files, set 'Date format in the files' to dd/mm/yyyy (UK).")
+    elif fmt == "%d/%m/%Y" and not S.get("dayfirst") and ambiguous:
+        st.info(f"The files are written dd/mm/yyyy, but {ambiguous} date(s) typed as text in this SOV (such as 03/04/2026) are read month first. If your SOV text dates are UK dates, tick 'Read SOV text dates day first'. "
+                "Real Excel dates are not affected.")
+    if fmt != "%d/%m/%Y":
+        if st.button("Write UK dates (dd/mm/yyyy) in the files", key=f"uk_dates_{ctx}_{target}", type="primary"):
+            ss[f"opengrp_{ctx}"] = "dates"
+            if on_session:
+                ss.S["date_out"] = "%d/%m/%Y"
+            else:
+                lib.working_update(target, settings={**S, "date_out": "%d/%m/%Y"})
+            ss.profile_ver += 1
+            flash("Dates in the files are now written dd/mm/yyyy (UK)" + (f" and saved to {target}." if saved else " - this SOV has no account yet, so it applies to this session only."))
+            st.rerun()
+
+
 def assumptions_panel(ctx="rv", account=None):
     """Every assumption, grouped by what it does. Apply a group and it is used at once and saved to the account."""
     ss = st.session_state
@@ -5319,11 +5392,11 @@ def assumptions_panel(ctx="rv", account=None):
     fc = lib.frozen_content(target) if saved else None
     frozen = fc["settings"] if fc else None
     src_cols = _source_cols() if ss.raw is not None else []
-    sig = target + json.dumps({k: S[k] for k in PROFILE_KEYS}, sort_keys=True, default=str)
-    if ss.get(f"assig_{ctx}") != sig:                       # the rules changed (applied here, a fix, a discard, a restore, another account): every widget starts again from them
+    tok = hashlib.md5((target + json.dumps({k: S[k] for k in PROFILE_KEYS}, sort_keys=True, default=str)).encode()).hexdigest()[:8]
+    if ss.get(f"astok_{ctx}") != tok:                       # the rules changed (applied here, a fix, a discard, a restore, another account): new widget keys, old states dropped
         for kk in [x for x in list(ss.keys()) if x.startswith(f"asw_{ctx}_")]:
             ss.pop(kk, None)
-        ss[f"assig_{ctx}"] = sig
+        ss[f"astok_{ctx}"] = tok
     q = st.text_input("Find an assumption", key=f"as_find_{ctx}", placeholder="e.g. deductible, DESIGNCODE, dates, premium").strip().lower()
     st.markdown(f'<p class="note">{"Changes you apply are used immediately and saved to <b>" + target + "</b>" if saved else "This SOV has no account yet: changes apply to this session only"}. '
                 f'<b>◆</b> marks a value changed since the last version. Hover a setting for its meaning and the app default.</p>', unsafe_allow_html=True)
@@ -5334,12 +5407,15 @@ def assumptions_panel(ctx="rv", account=None):
             continue
         shown += 1
         n_ch = sum(1 for k in keys if frozen is not None and S[k] != frozen.get(k, DEFAULTS[k]))
-        with st.expander(gtitle, expanded=bool(q)):
+        with st.expander(gtitle, expanded=bool(q) or ss.get(f"opengrp_{ctx}") == gid):
             st.caption(gdesc + (f"  ·  {n_ch} changed since the last version" if n_ch else ""))
+            if gid == "dates":
+                date_panel(S, target, saved, on_session, ctx)
             if gid == "rows":
                 pc1, pc2 = st.columns([4, 1.4], vertical_alignment="bottom")
                 pick = pc1.selectbox("Add a common rule", list(ROW_RULE_PRESETS), key=f"preset_{ctx}_{target}")
                 if pc2.button("Add this rule", key=f"preset_go_{ctx}_{target}", **STRETCH):
+                    ss[f"opengrp_{ctx}"] = "rows"
                     have = [normalize_rule(x) for x in (S.get("row_rules") or [])]
                     rule = ROW_RULE_PRESETS[pick]
                     if rule in have:
@@ -5372,6 +5448,7 @@ def assumptions_panel(ctx="rv", account=None):
                     flash("The row rules were not saved: " + "; ".join(bad[:4]), "warn")
                 else:
                     flash("Nothing changed.", "warn")
+                ss[f"opengrp_{ctx}"] = gid
                 st.rerun()
     if not shown:
         st.markdown('<p class="note">No assumption matches that search.</p>', unsafe_allow_html=True)
@@ -6576,6 +6653,10 @@ Your SOV, corrections and accepted warnings are only in this browser session; th
 **Currency.** Map a SOV column to the field *Currency* (headers such as Currency or CCY are found automatically). Codes, symbols and names ($, GBP, Pounds, EUR) are understood. It fills every currency column of the LOC and the ACC; rows with no currency use the account's *Currency when the SOV has none*. Values are not converted. The Working sheet and the control totals show the currency, and check Q38 flags one it cannot read.
 
 **How do I accept a warning?** Press *Accept this warning* at the top of the issue (type a note beside it if you like). It is recorded and the next issue opens.
+
+**How do I get UK dates (dd/mm/yyyy) in the files?** Review > Assumptions > *Dates* > set **Date format in the files** to *dd/mm/yyyy (UK)*, or press *Write UK dates*. The group shows a live example from your SOV (2026-01-09 becomes 09/01/2026). The DOL account does this by default. The other setting, *Read SOV text dates day first*, is only about dates typed as text in the SOV (03/04/2026); it never changes the files. Real Excel dates are never ambiguous.
+
+**The app opened the wrong sheet (a Cover Page).** It now picks the data sheet by measuring each sheet and ignoring sheets called Cover, Notes, Readme, Summary and the like. You can still choose the sheet by hand on Upload.
 
 **What does the geocoder do?** It is optional - RMS geocodes addresses itself on import. It is untested against your RMS tenant; use *Test one address* first.
 
