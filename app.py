@@ -42,9 +42,21 @@ import streamlit as st
 # Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
 # The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
 # ----------------------------------------------------------------------------------------------------------------------
-APP_VERSION = "2.9.0"
-APP_DATE = "2026-12-03"
+APP_VERSION = "2.10.0"
+APP_DATE = "2026-12-16"
 CHANGELOG = [
+    ("2.10.0", "2026-12-16", [
+        "Deductibles are never silently 0. Text such as '2% / $25,000 min', '$1,000 AOP', '$2,500 per occurrence' and '5% (min $2,500)' was not understood and went into the files as a deductible of 0. "
+        "It is now read: the amount or percentage is used, words such as AOP / per occurrence are ignored, and a split deductible such as '1,000 AOP / 5% Wind' or '$5,000 AOP; 2% Named Storm' gives 1,000 "
+        "to the other perils and 5% to windstorm and tornado (a separate Wind deductible column still wins). 'None', 'Nil' and '-' are 0.",
+        "New check Q42 (critical): a deductible with no amount the app can read ('TBD'). New check Q43 (warning): a deductible read with an assumption - a minimum or maximum that the LOC cannot hold "
+        "('2% / $25,000 min' gives 2%), two amounts with no peril named ('1,000/2,500' gives the last, as before) or only a wind deductible. Both show the SOV text next to the value used, and can be corrected in the table.",
+        "Text dates: one day / month order for the whole SOV. A date such as 13/04/2026 used to be read day first even when the account reads month first, while 03/04/2026 on the next row was read as 4 March - "
+        "so one SOV could mix both orders without any warning. The app now looks at every text date: if the SOV proves the other order (a day above 12), the whole SOV is read that way and new check Q44 says so, "
+        "with one click to save the order to the account. If the SOV holds both orders, the dates that do not fit are left unread and shown in Q04. Real Excel dates are not affected.",
+        "Geocoder: the LI API key set on the server (LI_API_KEY) is no longer put into the key box, which sent it to every user's browser. It is used on the server when the box is empty.",
+        "Files are unchanged for SOVs whose deductibles and dates were already read correctly (checked on the APD, DOL, Affordable Homes, Avant and General accounts).",
+    ]),
     ("2.9.0", "2026-12-03", [
         "Fix all at once. Every issue on Check & fix has 'Fix all N affected rows at once': set a value, clear it, trim it, keep the first N characters or cut a ZIP to 5 digits - on EVERY affected row, not only the first 300 shown in the table. "
         "Above the list, 'Fix everything at once' shows every one-click fix with a tick box and applies the ticked ones together, and 'Accept all open warnings' accepts the rest in one go.",
@@ -208,7 +220,7 @@ FIELDS = [
     ("RoofFrame_Description", "Roof frame", "Secondary", "text", "first", ""),
     ("RoofSys_Description", "Roof cover / system", "Secondary", "text", "first", ""),
     ("Limit", "Limit", "Terms", "num", "first", "Optional site limit."),
-    ("Deductible", "Deductible", "Terms", "text", "first", "5% or 5,000 or 1,000/2,500 (last part is used)."),
+    ("Deductible", "Deductible", "Terms", "text", "first", "5% or 5,000 or '1,000 AOP / 2% Wind' (the wind part goes to windstorm and tornado). Two amounts with no peril named: the last is used. Text the app cannot read is check Q42."),
     ("Earthquake Exclusion", "Earthquake excluded? (Y/N)", "Terms", "text", "first", "Y = excluded."),
     ("Flood Exclusion", "Flood excluded? (Y/N)", "Terms", "text", "first", "Y = excluded."),
     ("Wind Hail Exclusion", "Wind / hail excluded? (Y/N)", "Terms", "text", "first", "Y = excluded."),
@@ -335,7 +347,7 @@ PROJECT_DEFAULTS = {"name": "", "period": "", "lob": "", "prepared_by": "", "che
 # label and plain-English meaning of every assumption (used by the Accounts page and the mapping file)
 SETTING_INFO = {
     "currency": ("Currency when the SOV has none", "Written in every currency column unless a Currency column is mapped (symbols and names such as $ or Pounds are understood)."), "country_default": ("Country when blank", "ISO2 country used when the SOV has none."),
-    "dayfirst": ("Read SOV text dates day first (dd/mm/yyyy)", "Only for dates typed as TEXT in the SOV, such as 03/04/2026 (is that 3 April or 4 March?). Real Excel dates are never ambiguous. This does NOT change the format of the files - use 'Date format in the files' for that."),
+    "dayfirst": ("Read SOV text dates day first (dd/mm/yyyy)", "Only for dates typed as TEXT in the SOV, such as 03/04/2026 (is that 3 April or 4 March?). Real Excel dates are never ambiguous. If the SOV itself proves the other order (a day above 12, such as 13/04/2026), the whole SOV is read that way and check Q44 says so. This does NOT change the format of the files - use 'Date format in the files' for that."),
     "date_out": ("Date format in the files", "How every date in the LOC and ACC (and the Working sheet) is written: dd/mm/yyyy (UK), mm/dd/yyyy (US) or yyyy-mm-dd."),
     "year_format": ("Year built written as", "'year' = 4-digit year, 'legacy' = 01/01/yyyy."), "unknown_year": ("Unknown year written as", "Used when year format is 'year'."),
     "year_cap": ("Cap year built at", "0 = no cap."), "strip_unit_words": ("Remove Suite / Unit / Floor words", "Only when address text is cleaned."),
@@ -1888,10 +1900,49 @@ def num_series(s: pd.Series):
 _DATE_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
 
+_NUM_DATE = re.compile(r"^\s*(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4}|\d{2})(?:[ T]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp][Mm])?)?\s*$")
+
+
+def _num_date(m, dayfirst: bool):
+    """A dd/mm/yyyy or mm/dd/yyyy text date read in the ORDER GIVEN - never swapped when the day is above 12 (that silently mixed the two orders)."""
+    a, b, y = int(m.group(1)), int(m.group(2)), m.group(3)
+    yr = int(y) if len(y) == 4 else (2000 + int(y) if int(y) <= 69 else 1900 + int(y))
+    d_, mo = (a, b) if dayfirst else (b, a)
+    try:
+        t = pd.Timestamp(yr, mo, d_)
+    except ValueError:
+        return pd.NaT
+    return t if 1900 <= t.year <= 2100 else pd.NaT
+
+
+def date_order_evidence(series_list) -> dict:
+    """What the SOV's text dates prove about day / month order. d: values that can only be day first (13/04/2026); m: only month first (04/13/2026);
+    amb: values that read differently each way (03/04/2026)."""
+    d = m = amb = 0
+    for s in series_list:
+        if s is None or not len(s):
+            continue
+        for v in pd.unique(s):
+            mm = _NUM_DATE.match(str(v))
+            if not mm:
+                continue
+            a, b = int(mm.group(1)), int(mm.group(2))
+            if a > 12 >= b:
+                d += 1
+            elif b > 12 >= a:
+                m += 1
+            elif a != b and a <= 12 and b <= 12:
+                amb += 1
+    return {"d": d, "m": m, "amb": amb}
+
+
 def parse_date(x, dayfirst=False):
     x = str(x).strip()
     if not x:
         return pd.NaT
+    mm = _NUM_DATE.match(x)
+    if mm:
+        return _num_date(mm, dayfirst)
     try:
         if re.fullmatch(r"\d{5}(\.\d+)?", x):
             v = float(x)
@@ -1964,17 +2015,109 @@ def parse_bldgs(x, minimum=1):
     return int(round(v)) if v == v and v >= 1 else 1
 
 
-def parse_ded(x):
-    """'5%' -> 0.05 ; '1,000/2,500' -> 2500 ; '5000' -> 5000 ; else NaN"""
+_DED_FILLER = re.compile(r"\b(?:aop|all\s+other\s+perils?|other\s+perils?|per\s+(?:occurrence|occ|claim|loss|location|loc|building|bldg|unit|vehicle|item|event)|"
+                         r"each\s+(?:occurrence|claim|loss|location)|any\s+one\s+(?:occurrence|loss|claim|event)|deductibles?|ded|flat|amount|of\s+(?:tiv|value|loss)|"
+                         r"usd|gbp|eur|cad|us\$?|dollars?)\b\.?", re.I)
+_DED_WIND = re.compile(r"\b(?:wind(?:storm)?|windhail|wh|hail|hurricane|hurr|named\s+storm|ns|nws|storm|tornado)\b", re.I)
+_DED_MIN = re.compile(r"\b(?:min(?:imum)?|subject\s+to(?:\s+a)?(?:\s+min(?:imum)?(?:\s+of)?)?)\b\.?", re.I)
+_DED_MAX = re.compile(r"\b(?:max(?:imum)?)\b\.?", re.I)
+_DED_AMOUNT = re.compile(r"\(?-?[$£€]?\s*\d[\d,]*(?:\.\d+)?\s*(?:k|mm|m|b)?\)?(?![\w])", re.I)
+
+
+def _ded_amount(part: str):
+    """One amount from a piece of deductible text: '5%' -> 0.05, '$25,000' -> 25000, '1,000 AOP' -> 1000. NaN when there is no single amount."""
+    t = part.strip()
+    if not t:
+        return np.nan
+    if "%" in t:
+        nums = re.findall(r"\d+(?:\.\d+)?(?=\s*%)", t)
+        return float(nums[0]) / 100.0 if len(nums) == 1 else np.nan
+    v = parse_num(t)
+    if v == v:
+        return v
+    t2 = _DED_FILLER.sub(" ", t)
+    v = parse_num(t2)
+    if v == v:
+        return v
+    hits = [h for h in _DED_AMOUNT.findall(t2) if re.search(r"\d", h)]
+    return parse_num(hits[0]) if len(hits) == 1 else np.nan
+
+
+def _ded_text(v) -> str:
+    return f"{v * 100:g}%" if 0 < v < 1 else f"{v:,.0f}"
+
+
+def parse_ded_parts(x) -> tuple:
+    """Deductible text -> (aop, wind, note, status).
+    aop: the deductible for the perils in general; wind: a windstorm / hail deductible written in the same cell (NaN when none).
+    status: '' (blank), 'ok' (read as written), 'assumed' (read, but something in the text could not be carried - the note says what), 'bad' (no amount found).
+    '5%' -> 0.05 | '$1,000 AOP' -> 1000 | '1,000 AOP / 5% Wind' -> 1000 and wind 0.05 | '2% / $25,000 min' -> 0.02 (minimum not carried) | '1,000/2,500' -> 2500 (as before: the last amount)."""
     s = str(x).strip()
     if not s:
-        return np.nan
-    if "%" in s:
-        v = parse_num(s.replace("%", "").split("/")[-1])
-        return v / 100.0 if v == v else np.nan
-    if "/" in s:
-        s = s.split("/")[-1]
-    return parse_num(s)
+        return np.nan, np.nan, "", ""
+    v = parse_num(s)
+    if v == v:                                                     # the usual case: a plain number
+        return v, np.nan, "", "ok"
+    u = re.sub(r"[^A-Z]", "", s.upper())
+    if u in ("NIL", "NONE", "NODEDUCTIBLE", "NODED", "ZERO") or s in ("-", "--"):
+        return 0.0, np.nan, "", "ok"
+    if u in ("NA", "NOTAPPLICABLE"):
+        return 0.0, np.nan, "N/A is read as no deductible (0)", "assumed"
+    t = s.replace("–", "-").replace("—", "-")
+    t = re.sub(r"[()\[\]]", " ", t)                                  # '5% (min $2,500)': brackets only group words here (a bracketed negative number was read above)
+    t = re.sub(r"\bw\s*/\s*h\b", "wh", t, flags=re.I)              # W/H and wind/hail are labels, not two amounts
+    t = re.sub(r"\bwind\s*/\s*hail\b", "windhail", t, flags=re.I)
+    t = re.sub(r"\ball\s+other\s+perils\b", "aop", t, flags=re.I)
+    pieces = [p_ for p_ in re.split(r"\s*(?:/|;|\||\band\b|\bplus\b|\+|,\s+)\s*", t, flags=re.I) if p_.strip()]
+    aops, winds, mins, maxs = [], [], [], []
+    for p_ in pieces:
+        m_min = _DED_MIN.search(p_)
+        m_max = _DED_MAX.search(p_)
+        main, extra, bucket = p_, "", None
+        if m_min:
+            main, extra, bucket = p_[:m_min.start()], p_[m_min.end():], mins
+        elif m_max:
+            main, extra, bucket = p_[:m_max.start()], p_[m_max.end():], maxs
+        if bucket is not None:
+            ev = _ded_amount(extra)
+            if ev == ev:                                           # '2% min $5,000', 'subject to a minimum of $10,000'
+                bucket.append(ev)
+            elif "%" not in main:                                  # the amount is before the word: '$25,000 min'
+                mv = _ded_amount(main)
+                if mv == mv:
+                    bucket.append(mv)
+                    main = ""
+        if not main.strip():
+            continue
+        av = _ded_amount(main)
+        if av != av:
+            continue
+        (winds if _DED_WIND.search(main) else aops).append(av)
+    notes = []
+    status = "ok"
+    if not aops and not winds:
+        return np.nan, np.nan, "No amount could be read from this text.", "bad"
+    aop = aops[-1] if aops else np.nan
+    wind = winds[-1] if winds else np.nan
+    if len(set(aops)) > 1:
+        notes.append(f"{len(aops)} amounts and no peril named for them: the last one is used")
+        status = "assumed"
+    if not aops and winds:
+        notes.append("only a wind deductible is given: the other perils get 0")
+        status = "assumed"
+    if mins:
+        notes.append(f"minimum {_ded_text(mins[-1])} is not carried (the LOC holds one deductible per peril)")
+        status = "assumed"
+    if maxs:
+        notes.append(f"maximum {_ded_text(maxs[-1])} is not carried")
+        status = "assumed"
+    return aop, wind, "; ".join(notes), status
+
+
+def parse_ded(x):
+    """'5%' -> 0.05 ; '1,000/2,500' -> 2500 ; '5000' -> 5000 ; '2% / $25,000 min' -> 0.02 ; else NaN. See parse_ded_parts for the wind part and what was assumed."""
+    aop, wind, _n, _s = parse_ded_parts(x)
+    return aop if aop == aop else wind
 
 
 def parse_sprinkler(x):
@@ -2602,6 +2745,7 @@ EDIT_FIELDS = {   # key -> (label, working-table column, kind)
     "Premium": ("Premium", "Premium", "num"), "Currency": ("Currency", "Currency (SOV)", "text"),
     "Yearbuilt description": ("Year built", "Year built (SOV)", "text"), "No of stories description": ("Stories", "Stories (SOV)", "text"),
     "FloorArea_Description": ("Floor area", "Floor area (SOV)", "text"),
+    "Deductible": ("Deductible", "Deductible (SOV)", "text"), "Wind Deductible": ("Wind deductible", "Wind deductible (SOV)", "text"),
     "Incep_Description": ("Inception", "Inception (SOV)", "text"), "Exp_Description": ("Expiry", "Expiry (SOV)", "text"),
     "BLDGCLASS": ("Construction code", "BLDGCLASS", "code:con"), "OCCTYPE": ("Occupancy code", "OCCTYPE", "code:occ"),
 }
@@ -2694,6 +2838,19 @@ CHECKS = {
             "but they are the usual cause of mismatches between systems.",
             "Apply a text rule: 'Letters, numbers and spaces only' cleans all five fields in one click. Policy numbers are never changed.", [],
             [{"kind": "text_preset", "label": "Apply 'Letters, numbers and spaces only' to names and addresses (saved as text rules)", "preset": "Letters, numbers and spaces only (names and addresses)"}]),
+    "Q42": ("Critical", "Deductible readable", "The deductible (or wind deductible) cell holds text with no amount the app can read (for example 'TBD' or '$1M max'). "
+            "Until it is fixed these locations get a deductible of 0, which overstates the modelled loss.",
+            "Type the deductible as an amount (2500) or a percentage (2%). For split deductibles write them as '1,000 AOP / 2% Wind'.", ["Deductible", "Wind Deductible"], []),
+    "Q43": ("Warning", "Deductible read with an assumption", "The deductible text was read, but part of it cannot be carried into the files as written - for example a minimum "
+            "('2% / $25,000 min' gives 2%), two amounts with no peril named ('1,000/2,500' gives the last), or only a wind deductible. The Note says which.",
+            "Check the value used (column 'Deductible used'). If it is right, accept the warning; otherwise type the deductible you want.", ["Deductible", "Wind Deductible"], []),
+    "Q44": ("Warning", "Day / month order of text dates", "Dates typed as text (such as 03/04/2026) can be read two ways. The app looks at all the text dates in the SOV: "
+            "a day above 12 in the first place (13/04/2026) proves day first; above 12 in the second place (04/13/2026) proves month first. "
+            "When the SOV proves the opposite of the account's setting, the whole SOV is read the way the data proves, so every row is read the same way. "
+            "When the SOV holds both kinds, the dates that do not fit the setting are left unread (check Q04).",
+            "Save the order the data shows to the account, so the next SOV starts from it.", _DATES,
+            [{"kind": "setting", "label": "Read text dates day first (dd/mm/yyyy) for this account", "set": {"dayfirst": True}},
+             {"kind": "setting", "label": "Read text dates month first (mm/dd/yyyy) for this account", "set": {"dayfirst": False}}]),
     "Q41": ("Warning", "Account / insured name 60 characters or fewer", "The account (insured) name is longer than 60 characters. The Excel tool failed these; RMS can reject or cut them.",
             "Cut the name to 60 characters at a whole word. It is saved as a text rule with the account.", [],
             [{"kind": "text_preset", "label": "Cut the account name to 60 characters at a whole word (saved as a text rule)", "preset": "Insured / account name at most 60 characters"}]),
@@ -3041,8 +3198,27 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         acc_name_src = txc("ACCNTNAME", g("ACCNTNAME")) if "ACCNTNAME" in tx_rules else g("ACCNTNAME")
 
     # ---- 2. dates ----------------------------------------------------------------------------------------------------
-    inc, inc_bad = date_series(g("Incep_Description"), S["dayfirst"])
-    exp, exp_bad = date_series(g("Exp_Description"), S["dayfirst"])
+    ev = date_order_evidence([g("Incep_Description"), g("Exp_Description")])     # one order for the whole SOV, worked out from the data where it can be
+    dayfirst = bool(S["dayfirst"])
+    date_order = {"rows": None, "note": "", "dayfirst": dayfirst}
+    setting_txt = "day first (dd/mm/yyyy)" if dayfirst else "month first (mm/dd/yyyy)"
+    if ev["d"] and not ev["m"] and not dayfirst:
+        dayfirst = True
+        date_order["note"] = (f"The account reads text dates {setting_txt}, but {ev['d']} date value(s) here can only be day first (such as 13/04/2026), "
+                              f"so this SOV was read day first (dd/mm/yyyy) - including {ev['amb']} value(s) such as 03/04/2026 that read either way.")
+    elif ev["m"] and not ev["d"] and dayfirst:
+        dayfirst = False
+        date_order["note"] = (f"The account reads text dates {setting_txt}, but {ev['m']} date value(s) here can only be month first (such as 04/13/2026), "
+                              f"so this SOV was read month first (mm/dd/yyyy) - including {ev['amb']} value(s) such as 03/04/2026 that read either way.")
+    elif ev["d"] and ev["m"]:
+        date_order["note"] = (f"This SOV holds both orders: {ev['d']} value(s) can only be day first and {ev['m']} only month first. "
+                              f"Dates were read {setting_txt}; those that do not fit are left unread (Q04). Check the source - a column may have been pasted from another system.")
+    date_order["dayfirst"] = dayfirst
+    inc, inc_bad = date_series(g("Incep_Description"), dayfirst)
+    exp, exp_bad = date_series(g("Exp_Description"), dayfirst)
+    if date_order["note"]:
+        is_num = lambda s_: s_.map(lambda v: bool(_NUM_DATE.match(str(v))))       # noqa: E731
+        date_order["rows"] = is_num(g("Incep_Description")) | is_num(g("Exp_Description"))
     if int(S.get("exp_default_days") or 0):
         exp = exp.where(~(exp.isna() & ~exp_bad & (g("Exp_Description") == "")), inc + pd.Timedelta(days=int(S["exp_default_days"])))
     for key, attr in (("inception", "inc"), ("expiry", "exp")):
@@ -3284,7 +3460,19 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         lp = (S.get("lob_perils") or {}).get(p)
         if lp:                                              # this peril is only covered for some lines of business
             covered[p] = covered[p] & g("LOB").str.upper().str.strip().isin([str(v).upper().strip() for v in lp])
-    ded_in = uniq_map(g("Deductible"), parse_ded).astype(float) if "Deductible" in W else pd.Series(np.nan, index=R.index)
+    ded_parts = uniq_map(g("Deductible"), parse_ded_parts) if "Deductible" in W else pd.Series([(np.nan, np.nan, "", "")] * n, index=R.index)
+    ded_in = ded_parts.map(lambda t: t[0]).astype(float)
+    ded_txt_wind = ded_parts.map(lambda t: t[1]).astype(float)          # a wind / named storm amount written in the Deductible cell ('1,000 AOP / 5% Wind')
+    ded_status = ded_parts.map(lambda t: t[3])
+    ded_note = ded_parts.map(lambda t: t[2])
+    if "Wind Deductible" in W:                                          # a separate wind deductible column is read the same way
+        wparts = uniq_map(g("Wind Deductible"), parse_ded_parts)
+        wind_col = wparts.map(lambda t: t[1] if t[1] == t[1] else t[0]).astype(float)
+        wstat = wparts.map(lambda t: t[3])
+        wnote = wparts.map(lambda t: t[2])
+    else:
+        wind_col = pd.Series(np.nan, index=R.index)
+        wstat = wnote = blank
     if S["ded_mode"] == "none":
         ded = pd.Series(0.0, index=R.index)
     elif S["ded_mode"] == "fixed":
@@ -3299,9 +3487,12 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         looked = suffix.str.strip().str.upper().map(dmap)
         suffix_miss = looked.isna()
         ded = looked.fillna(0.0)
+    ded_check = S["ded_mode"] == "column" and not dtab                    # the SOV's deductible text is only used (and checked) when the deductible comes from the column
     ded_wind = ded
+    if ded_check:
+        ded_wind = ded_txt_wind.fillna(ded)                              # wind part of the Deductible cell, else the general deductible
     if "Wind Deductible" in W and S["ded_mode"] == "column":
-        ded_wind = uniq_map(g("Wind Deductible"), parse_ded).astype(float).fillna(ded)
+        ded_wind = wind_col.fillna(ded_wind)                             # a separate wind deductible column wins
     if S.get("wind_pct_ded") and S["ded_mode"] == "column" and "Wind Hail Exclusion" in W:          # a % in the wind column (5%) is the windstorm / tornado deductible
         wind_pct = uniq_map(g("Wind Hail Exclusion"), lambda x: parse_ded(x) if "%" in x else np.nan).astype(float)
         ded_wind = wind_pct.fillna(ded_wind)
@@ -3431,6 +3622,7 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         "Floor area (SOV)": g("FloorArea_Description").values, "Inception (SOV)": g("Incep_Description").values, "Expiry (SOV)": g("Exp_Description").values,
         "Building": b.values, "Contents": c.values, "BI": bi.values, "TIV": tiv.values, "% of TIV": tiv_pct.values, "Premium": prem.values,
         "Currency (SOV)": g("Currency").values, "Currency": cur_s.values,
+        "Deductible (SOV)": g("Deductible").values, "Deductible used": ded.values, "Wind deductible (SOV)": g("Wind Deductible").values, "Wind deductible used": ded_wind.values,
     })
     work["inc"], work["exp"] = inc.values, exp.values
     work["ST"], work["ZIP"], work["CTRY"] = statec.values, zipc.values, cntry.values
@@ -3523,6 +3715,23 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
                  not_alnum_space_mask(loc_txt) | not_alnum_space_mask(street) | not_alnum_space_mask(city) | not_alnum_space_mask(county))
     add("Q40", chars_bad, flag=False)
     add("Q41", too_long_mask(acc_name_src, 60) if S.get("acc_name_mode") != "policy" else None)
+    use_wind_col = "Wind Deductible" in W and S["ded_mode"] == "column"
+    ded_bad = ((ded_status == "bad") & ded_check) | ((wstat == "bad") & use_wind_col)
+    ded_assumed = (((ded_status == "assumed") & ded_check) | ((wstat == "assumed") & use_wind_col)) & ~ded_bad
+    ex_notes = []
+    for txt_, nt_, v_ in zip(g("Deductible")[ded_assumed & ded_check & (ded_status == "assumed")], ded_note[ded_assumed & ded_check & (ded_status == "assumed")], ded[ded_assumed & ded_check & (ded_status == "assumed")]):
+        e_ = f"'{txt_}' -> {_ded_text(v_) if v_ else '0'}: {nt_}"
+        if e_ not in ex_notes:
+            ex_notes.append(e_)
+        if len(ex_notes) >= 3:
+            break
+    if use_wind_col and not ex_notes:
+        for txt_, nt_ in zip(g("Wind Deductible")[(wstat == "assumed")], wnote[(wstat == "assumed")]):
+            ex_notes.append(f"wind '{txt_}' ({nt_})")
+            break
+    add("Q42", ded_bad)
+    add("Q43", ded_assumed, note=("For example: " + "; ".join(ex_notes)) if ex_notes else "")
+    add("Q44", date_order["rows"], note=date_order["note"])
     qc = pd.DataFrame(qc_rows)
     work["Issues"] = flags.str.strip().values
 
@@ -6587,6 +6796,8 @@ def _edit_table(cid, res, ids, fields):
     edit_cols = [EDIT_FIELDS[f][1] for f in fields]
     ctx = ["_row"] + (["Sheet"] if have_sheet else []) + [c for c in ("ACCNTNUM", "LOCNUM") if c not in edit_cols]
     ctx += [c for c in ("Street (SOV)", "City (SOV)", "State (SOV)") if c not in edit_cols][:2] + ["TIV"]
+    if {"Deductible", "Wind Deductible"} & set(fields):                 # show what the app made of the text next to it
+        ctx += [c for c in ("Deductible used", "Wind deductible used") if c in sub.columns]
     ed_cols, cfg = [], {}
     cbs = {"con": res["books"]["con"], "occ": res["books"]["occ"]}
     for fk in fields:
@@ -6850,7 +7061,13 @@ def geo_tab(res):
                 f"Coordinates already in the SOV are never overwritten, and results are cached so each address is only looked up once.")
     st.markdown('<p class="note">Uses the Moody\'s RMS Location Intelligence geocoder. Not tested against your tenant yet - run <b>Test one address</b> first and check the answer.</p>', unsafe_allow_html=True)
     c1, c2, c3 = st.columns(3)
-    key = c1.text_input("LI API key", os.environ.get("LI_API_KEY", ""), type="password", help="Or set LI_API_KEY in the app's environment variables.")
+    server_key = os.environ.get("LI_API_KEY", "").strip()         # never put into a widget: a widget's value is sent to every viewer's browser
+    typed = c1.text_input("LI API key", "", type="password",
+                          placeholder="Using the key set on the server" if server_key else "Paste your key",
+                          help=("A key is set on the server (LI_API_KEY) and is used when this box is empty. It is never shown or sent to your browser. "
+                                "Paste a key here only to use a different one for this session.") if server_key else
+                               "Or ask for LI_API_KEY to be set in the app's environment variables, so nobody has to paste it.")
+    key = typed.strip() or server_key
     host = c2.text_input("Host", os.environ.get("RMS_HOST", "api-euw1.rms.com"))
     ver = c3.selectbox("Geocode version", ["latest", "25.0", "24.0", "23.0", "22.0"])
     verify = st.checkbox("Verify SSL certificate", os.environ.get("SSL_VERIFY", "1") not in ("0", "false", "False"))

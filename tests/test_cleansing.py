@@ -1,0 +1,159 @@
+"""
+Regression tests for the cleansing engine (no browser needed).
+
+    pip install pytest
+    pytest tests
+
+app.py starts the Streamlit page when it is imported, so the tests load everything above the final main() call
+with a do-nothing stand-in for Streamlit. Nothing is written outside a temporary folder.
+"""
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+APP = Path(__file__).resolve().parents[1] / "app.py"
+
+
+class _Any:
+    def __getattr__(self, k):
+        return _Any()
+
+    def __call__(self, *a, **k):
+        return a[0] if (a and callable(a[0]) and not k) else _Any()
+
+    def __iter__(self):
+        return iter([])
+
+    def __bool__(self):
+        return False
+
+
+@pytest.fixture(scope="session")
+def app():
+    try:
+        pd.set_option("future.infer_string", False)          # pandas 3: behave like the pandas 2 the app is pinned to
+    except Exception:
+        pass
+    stub = types.ModuleType("streamlit")
+    stub.__getattr__ = lambda k: _Any()
+    saved = sys.modules.get("streamlit")
+    sys.modules["streamlit"] = stub
+    os.environ["STORE_DIR"] = tempfile.mkdtemp()
+    src = APP.read_text(encoding="utf-8")
+    src = src[:src.rstrip().rfind("\nmain()")]
+    mod = types.ModuleType("rms_app")
+    exec(compile(src, str(APP), "exec"), mod.__dict__)
+    if saved is not None:
+        sys.modules["streamlit"] = saved
+    return mod
+
+
+@pytest.fixture()
+def demo(app):
+    lib = app.Library(tempfile.mkdtemp())
+    raw = app.make_demo(60)
+    cols = [c for c in raw.columns if c not in ("_row", "_id")]
+    mapping = {c: v[0] for c, v in app.suggest_mapping(cols, lib).items() if v[0]}
+    return lib, raw, mapping
+
+
+def run(app, demo, raw=None, **settings):
+    lib, raw0, mapping = demo
+    res = app.build(raw0 if raw is None else raw, mapping, {**app.DEFAULTS, **settings}, dict(app.PROJECT_DEFAULTS), lib, {}, {})
+    return res, res["qc"].set_index("ID")
+
+
+# ---- deductibles ------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("text, aop, wind, status", [
+    ("5%", 0.05, None, "ok"),
+    ("5000", 5000, None, "ok"),
+    ("$1,000 AOP", 1000, None, "ok"),
+    ("$2,500 per occurrence", 2500, None, "ok"),
+    ("10K", 10000, None, "ok"),
+    ("None", 0, None, "ok"),
+    ("1000 AOP / 5% Wind", 1000, 0.05, "ok"),
+    ("$5,000 AOP; 2% Named Storm", 5000, 0.02, "ok"),
+    ("5% W/H, $2,500 AOP", 2500, 0.05, "ok"),
+    ("$1,000 all other perils / $5,000 wind/hail", 1000, 5000, "ok"),
+    ("2,500 / 2,500", 2500, None, "ok"),
+    ("2% / $25,000 min", 0.02, None, "assumed"),
+    ("2% min $5,000", 0.02, None, "assumed"),
+    ("5% (min $2,500)", 0.05, None, "assumed"),
+    ("2% of TIV subject to a minimum of $10,000", 0.02, None, "assumed"),
+    ("1,000/2,500", 2500, None, "assumed"),                    # unchanged from before: the last amount
+    ("1% Hurricane", None, 0.01, "assumed"),
+    ("N/A", 0, None, "assumed"),
+    ("TBD", None, None, "bad"),
+])
+def test_parse_ded_parts(app, text, aop, wind, status):
+    a, w, _note, s = app.parse_ded_parts(text)
+    assert s == status
+    assert (a != a) if aop is None else a == pytest.approx(aop)
+    assert (w != w) if wind is None else w == pytest.approx(wind)
+
+
+def test_deductibles_in_files_and_checks(app, demo):
+    raw = demo[1].copy()
+    raw.loc[1, "Deductible"] = "2% / $25,000 min"
+    raw.loc[2, "Deductible"] = "TBD"
+    raw.loc[3, "Deductible"] = "1000 AOP / 5% Wind"
+    res, qc = run(app, demo, raw)
+    loc = res["loc"]
+    assert loc.loc[1, "EQSITEDED"] == "0.02"
+    assert loc.loc[3, "EQSITEDED"] == "1000" and loc.loc[3, "WSSITEDED"] == "0.05" and loc.loc[3, "TOSITEDED"] == "0.05"
+    assert qc.loc["Q42", "Status"] == "FAIL" and qc.loc["Q42", "Rows"] == 1
+    assert qc.loc["Q43", "Status"] == "WARN"
+    rid = int(res["work"]["_id"].iloc[2])                       # correcting the row clears Q42
+    res2 = app.build(raw, demo[2], dict(app.DEFAULTS), dict(app.PROJECT_DEFAULTS), demo[0], {}, {rid: {"Deductible": "2500"}})
+    assert res2["qc"].set_index("ID").loc["Q42", "Status"] == "PASS"
+    assert res2["loc"]["EQSITEDED"].iloc[2] == "2500"
+
+
+# ---- dates ------------------------------------------------------------------------------------------------------------
+def _with_dates(raw, values):
+    r = raw.copy()
+    r["Eff Date"] = values
+    r["Exp Date"] = [v[:-1] + "7" for v in values]
+    return r
+
+
+def test_uk_dates_read_one_way_even_when_setting_is_us(app, demo):
+    vals = ["13/04/2026" if i % 2 else "03/04/2026" for i in range(len(demo[1]))]
+    res, qc = run(app, demo, _with_dates(demo[1], vals), dayfirst=False)
+    assert set(res["loc"]["INCEPTDATE"]) == {"04/03/2026", "04/13/2026"}      # 3 April and 13 April - never 4 March
+    assert qc.loc["Q44", "Status"] == "WARN" and qc.loc["Q04", "Rows"] == 0
+
+
+def test_ambiguous_dates_follow_the_setting(app, demo):
+    vals = ["03/04/2026"] * len(demo[1])
+    assert set(run(app, demo, _with_dates(demo[1], vals), dayfirst=False)[0]["loc"]["INCEPTDATE"]) == {"03/04/2026"}
+    assert set(run(app, demo, _with_dates(demo[1], vals), dayfirst=True)[0]["loc"]["INCEPTDATE"]) == {"04/03/2026"}
+
+
+def test_mixed_orders_are_not_guessed(app, demo):
+    vals = ["13/04/2026" if i % 2 else "04/13/2026" for i in range(len(demo[1]))]
+    res, qc = run(app, demo, _with_dates(demo[1], vals), dayfirst=True)
+    assert qc.loc["Q04", "Rows"] == len(vals) // 2 and qc.loc["Q44", "Status"] == "WARN"
+
+
+def test_iso_and_excel_dates_unaffected(app):
+    for v in ("2026-04-03", "20260403", "46115"):
+        assert app.parse_date(v, False) == app.parse_date(v, True) == pd.Timestamp(2026, 4, 3)
+
+
+# ---- every built-in account still builds ------------------------------------------------------------------------------
+def test_builtin_accounts_build(app):
+    lib = app.Library(tempfile.mkdtemp())
+    raw = app.make_demo(200, 3)
+    cols = [c for c in raw.columns if c not in ("_row", "_id")]
+    for name, prof in lib.profiles().items():
+        S = app.apply_profile_settings(dict(app.DEFAULTS), prof)
+        mapping = {c: v[0] for c, v in app.suggest_mapping(cols, lib, prof).items() if v[0]}
+        res = app.build(raw, mapping, S, dict(app.PROJECT_DEFAULTS), lib, app.profile_overrides(prof), {})
+        loc, acc = app.final_frames(res, S)
+        assert len(loc.columns) and len(acc.columns), name
