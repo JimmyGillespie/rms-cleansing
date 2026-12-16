@@ -234,3 +234,89 @@ def test_columns_recognised_from_values(app, demo):
     assert all(base[c][0] == f for c, f in got.items())                         # never a wrong field
     with_headers = app.suggest_mapping(cols, lib, None, {c: [v for v in raw[c].tolist() if v] for c in cols})
     assert with_headers == base                                                 # known headers are unchanged
+
+
+# ---- safe storage -----------------------------------------------------------------------------------------------------
+def test_saves_do_not_overwrite_each_other(app):
+    import json
+    d = tempfile.mkdtemp()
+    a, b = app.Library(d), app.Library(d)                      # two server processes
+    a.create_profile("X")
+    b.refresh()
+    a.d["profiles"]["X"]["settings"]["currency"] = "GBP"
+    a.save()
+    b.learn_columns({"Some New Header": "Premium"})            # b still holds the old copy of X
+    disk = json.loads(a.file.read_text(encoding="utf-8"))
+    assert disk["profiles"]["X"]["settings"]["currency"] == "GBP"
+    assert any(e.get("o") == "Some New Header" for e in disk["col_map"].values())
+    a.refresh()
+    b.refresh()
+    a.delete_profile("X")
+    b.learn_columns({"Other Header": "Premium"})
+    assert "X" not in json.loads(a.file.read_text(encoding="utf-8"))["profiles"]   # a deletion is not brought back
+
+
+def test_threads_saving_at_once(app):
+    import json
+    import threading
+    lib = app.Library(tempfile.mkdtemp())
+    bad = []
+
+    def w():
+        for i in range(60):
+            lib.d["col_map"][f"k{threading.get_ident()}_{i}"] = {"f": "Premium", "o": "x"}
+            if not lib.save():
+                bad.append(lib.note)
+    ts = [threading.Thread(target=w) for _ in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    disk = json.loads(lib.file.read_text(encoding="utf-8"))
+    assert not bad and sum(1 for k in disk["col_map"] if k.startswith("k")) == 240
+
+
+def test_damaged_file_never_wipes_the_library(app):
+    d = tempfile.mkdtemp()
+    a = app.Library(d)
+    a.create_profile("Keep")
+    a.save()
+    (Path(d) / "library.json").write_text('{"col_map": {"broken', encoding="utf-8")
+    b = app.Library(d)
+    assert "Keep" in b.d["profiles"]
+    assert any(f.name.startswith("library.damaged-") for f in Path(d).iterdir())
+
+
+# ---- since last time --------------------------------------------------------------------------------------------------
+def test_since_last_time(app, demo):
+    import numpy as np
+    lib, raw, mapping = demo
+    S, P = dict(app.DEFAULTS), dict(app.PROJECT_DEFAULTS)
+    last = app.build(raw, mapping, S, P, lib, {}, {})
+    snap = app.location_snapshot(last["work"])
+    ren = raw.sample(frac=1, random_state=2).reset_index(drop=True)
+    ren["Policy No"] = ren["Policy No"].str.replace("POL", "REN")
+    ren["_id"] = np.arange(len(ren))
+    j = ren.index[ren["Building Limit"].map(lambda v: app.parse_num(v) > 1e6)][0]
+    ren.loc[j, "Building Limit"] = str(app.parse_num(ren.loc[j, "Building Limit"]) * 10)
+    ren = ren.drop(index=7).reset_index(drop=True)
+    res = app.build(ren, mapping, S, P, lib, {}, {}, prior={"df": snap, "label": "last year"})
+    rn = res["renewal"]
+    b = rn["bridge"]
+    assert rn["counts"]["gone"] == 1 and rn["counts"]["changed"] >= 1
+    assert abs(b["last"] - b["gone"] + b["new"] + b["change"] - b["now"]) < 1
+    assert res["qc"].set_index("ID").loc["Q46", "Status"] == "WARN"
+    loc, _acc = app.final_frames(last, S)                              # last year's LOC file gives the same answer
+    from_loc = app.loc_file_to_snapshot(app.csv_bytes(loc, "csv"), "loc.csv")
+    res2 = app.build(ren, mapping, S, P, lib, {}, {}, prior={"df": from_loc, "label": "LOC"})
+    assert res2["renewal"]["counts"] == rn["counts"]
+    same = app.build(raw, mapping, S, P, lib, {}, {}, prior={"df": snap, "label": "x"})
+    assert same["renewal"]["counts"]["same"] == len(last["work"])
+
+
+def test_snapshot_store(app, demo):
+    lib, raw, mapping = demo
+    res = app.build(raw, mapping, dict(app.DEFAULTS), dict(app.PROJECT_DEFAULTS), lib, {}, {})
+    snap = app.location_snapshot(res["work"])
+    p = lib.save_location_snapshot("Acct", snap, {"file": "a.xlsx"})
+    assert lib.save_location_snapshot("Acct", snap, {"file": "a.xlsx"}) == p       # the same export is kept once
+    back = app.Library.load_location_snapshot(p)
+    assert len(back) == len(snap) and back["tiv"].sum() == pytest.approx(snap["tiv"].sum())

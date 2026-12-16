@@ -1,6 +1,13 @@
 # Changelog
 
-Current version: **2.11.0** (2026-12-16)
+Current version: **2.12.0** (2026-12-16)
+
+## 2.12.0 - 2026-12-16
+
+- Safe saving of the library (accounts, mappings, codes, fixes, history). Every save now changes only what that person changed, added or deleted, and keeps everyone else's saves - before, two people (or two copies of the app on the server) could overwrite each other's accounts, and a deleted account could come back. Saves take turns (a lock on the file), use their own temporary file, and the app picks up colleagues' changes as you work.
+- A damaged library file can no longer wipe the library: it is kept aside (library.damaged-...json) and the last good copy is loaded instead. A copy of the library is kept every day in a 'backups' folder next to it (the last 14 days). Problems are shown on the Library page.
+- Since last time. Each export keeps a small copy of its locations, and the account's next SOV is compared with it location by location - matched by address (street and ZIP or city, so new policy numbers at renewal do not matter), then coordinates, then policy and location number. The new 'Since last time' tab on Check & fix shows the TIV bridge (last time, gone, new, change on the same locations, now) and every location that is new, gone or changed. For the first time, compare with last year's LOC file instead (csv, txt or xlsx).
+- New checks: Q46 (warning) a location's value moved 25% or more and at least 50,000; Q47 (warning) construction, occupancy, year built or stories changed, or the coordinates moved more than 1 km; Q48 (info) new locations. The review workbook has a 'Since last time' sheet.
 
 ## 2.11.0 - 2026-12-16
 

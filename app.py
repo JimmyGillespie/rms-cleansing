@@ -42,9 +42,21 @@ import streamlit as st
 # Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
 # The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
 # ----------------------------------------------------------------------------------------------------------------------
-APP_VERSION = "2.11.0"
+APP_VERSION = "2.12.0"
 APP_DATE = "2026-12-16"
 CHANGELOG = [
+    ("2.12.0", "2026-12-16", [
+        "Safe saving of the library (accounts, mappings, codes, fixes, history). Every save now changes only what that person changed, added or deleted, and keeps everyone else's saves - "
+        "before, two people (or two copies of the app on the server) could overwrite each other's accounts, and a deleted account could come back. Saves take turns (a lock on the file), "
+        "use their own temporary file, and the app picks up colleagues' changes as you work.",
+        "A damaged library file can no longer wipe the library: it is kept aside (library.damaged-...json) and the last good copy is loaded instead. A copy of the library is kept every day "
+        "in a 'backups' folder next to it (the last 14 days). Problems are shown on the Library page.",
+        "Since last time. Each export keeps a small copy of its locations, and the account's next SOV is compared with it location by location - matched by address (street and ZIP or city, "
+        "so new policy numbers at renewal do not matter), then coordinates, then policy and location number. The new 'Since last time' tab on Check & fix shows the TIV bridge "
+        "(last time, gone, new, change on the same locations, now) and every location that is new, gone or changed. For the first time, compare with last year's LOC file instead (csv, txt or xlsx).",
+        "New checks: Q46 (warning) a location's value moved 25% or more and at least 50,000; Q47 (warning) construction, occupancy, year built or stories changed, "
+        "or the coordinates moved more than 1 km; Q48 (info) new locations. The review workbook has a 'Since last time' sheet.",
+    ]),
     ("2.11.0", "2026-12-16", [
         "Smart matching for construction and occupancy. A description is now compared with everything a person has already coded - this account's choices, the shared library and other accounts' choices - "
         "by its words and pieces of words, so typos, word order, abbreviations and extra words ('Wood frm', 'Masonry, joisted - 2 storey') no longer stop a match. Rare words count for more than common ones. "
@@ -1301,22 +1313,46 @@ class Library:
             d["sec"][f"{mod}|{desc.upper()}"] = {"m": mod, "d": desc, "c": code, "by": on, "on": on}
         return d
 
+    def _read(self, f: Path):
+        """A library file as a dict, or None when it is missing, unreadable or not a library."""
+        try:
+            if f.exists():
+                d = json.loads(f.read_text(encoding="utf-8"))
+                if isinstance(d, dict) and "col_map" in d:
+                    return d
+        except Exception:
+            pass
+        return None
+
     def _load(self):
-        d = None
-        for f in (self.file, self.dir / "library.bak.json"):
-            try:
-                if f.exists():
-                    d = json.loads(f.read_text(encoding="utf-8"))
-                    if isinstance(d, dict) and "col_map" in d:
+        """Load the library. A damaged file is never overwritten: it is moved aside and the newest good copy (the previous save, then the daily backups) is used."""
+        with self._locked():
+            d = self._read(self.file)
+            if d is None and self.file.exists():
+                bad = self.dir / f"library.damaged-{dt.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}.json"
+                try:
+                    os.replace(self.file, bad)
+                    self.note = f"library.json could not be read and was kept as {bad.name}."
+                except Exception:
+                    pass
+            if d is None:
+                for f in [self.dir / "library.bak.json"] + sorted((self.dir / "backups").glob("library-*.json"), reverse=True):
+                    d = self._read(f)
+                    if d is not None:
+                        if self.file.exists() or (self.dir / "library.bak.json").exists() or f.parent.name == "backups":
+                            self.note = (self.note + " " if self.note else "") + f"Loaded the copy {f.name}."
                         break
-                    d = None
-            except Exception:
-                d = None
-        if d is None:
-            d = self._fresh()
+            fresh = d is None
+            if fresh:
+                d = self._fresh()
+            d = self._upgrade(d)
             self.d = d
-            self.save(merge=False)
-        return self._upgrade(d)
+            self._base = self._hashes(d)
+            if fresh or not self.file.exists():
+                self._write(d)
+            self._seen = self._stamp()
+        return self.d
+
 
     @staticmethod
     def _upgrade(d):
@@ -1369,43 +1405,200 @@ class Library:
             d["col_map"].setdefault(canon_key(h), {"f": "-", "o": h, "by": "seed", "on": "seed"})
         return d
 
-    def _merge_from_disk(self):
-        """Pick up entries another session saved since we loaded (never overwrites ours)."""
-        try:
-            if self.file.exists():
-                disk = json.loads(self.file.read_text(encoding="utf-8"))
-                if disk.get("v", 1) < 2:
-                    return
-                for sec in SECTIONS:
-                    mine = self.d.setdefault(sec, {})
-                    for k, v in disk.get(sec, {}).items():
-                        mine.setdefault(k, v)
-        except Exception:
-            pass
+    # -- safe saving: one writer at a time, and every save changes only what this session changed ---------------------
+    _MISSING = object()
+    _PLOCKS = {}                                         # one lock per library file inside this server process (sessions are threads)
 
-    def save(self, merge: bool = True, bump: bool = True) -> bool:
-        """Atomic write + read-back check. True only if the file on disk matches memory."""
+    @staticmethod
+    def _h(v):
+        if v is Library._MISSING:
+            return None
+        return hashlib.md5(json.dumps(v, sort_keys=True, default=str, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    def _hashes(self, d: dict) -> dict:
+        for _ in range(5):                               # another session may be adding to a section while we look: try again
+            try:
+                return {sec: {k: self._h(v) for k, v in list((d.get(sec) or {}).items())} for sec in SECTIONS}
+            except RuntimeError:
+                time.sleep(0.01)
+        return {sec: {k: self._h(v) for k, v in dict(d.get(sec) or {}).items()} for sec in SECTIONS}
+
+    def _stamp(self):
         try:
-            if merge:
-                self._merge_from_disk()
-            hist = self.d.get("history", {})
-            if len(hist) > HISTORY_MAX:
-                for k in sorted(hist)[:len(hist) - HISTORY_MAX]:
-                    hist.pop(k, None)
-            payload = json.dumps(self.d, ensure_ascii=False, separators=(",", ":"))
-            tmp = self.file.with_suffix(".tmp")
+            st_ = self.file.stat()
+            return (st_.st_mtime_ns, st_.st_size)
+        except Exception:
+            return None
+
+    class _FileLock:
+        """Exclusive lock on library.lock: across threads of this process and across processes (Posit runs several)."""
+        def __init__(self, lib, timeout=60.0):
+            self.lib, self.timeout, self.fh = lib, timeout, None
+            key = str(lib.file)
+            self.plock = Library._PLOCKS.setdefault(key, __import__("threading").RLock())
+
+        def __enter__(self):
+            self.plock.acquire()
+            try:
+                self.fh = open(self.lib.dir / "library.lock", "a+")
+                t0 = time.time()
+                while True:
+                    try:
+                        try:
+                            import fcntl
+                            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except ImportError:                                  # Windows (running it on a PC)
+                            import msvcrt
+                            self.fh.seek(0)
+                            msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        return self
+                    except (BlockingIOError, PermissionError, OSError):
+                        if time.time() - t0 > self.timeout:
+                            raise TimeoutError("The library is busy (another save did not finish). Try again.")
+                        time.sleep(0.05)
+            except Exception:
+                if self.fh:
+                    self.fh.close()
+                    self.fh = None
+                self.plock.release()
+                raise
+
+        def __exit__(self, *exc):
+            try:
+                if self.fh:
+                    try:
+                        import fcntl
+                        fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+                    except ImportError:
+                        import msvcrt
+                        self.fh.seek(0)
+                        msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    self.fh.close()
+            finally:
+                self.plock.release()
+            return False
+
+    def _locked(self):
+        return Library._FileLock(self)
+
+    def _merge3(self, disk: dict | None):
+        """Three-way merge per entry: base = what this session last read or wrote, mine = memory, disk = the file now.
+        Only mine changed -> mine (including a deletion). Only disk changed -> disk. Both changed the same way -> either. Both changed differently -> mine (counted)."""
+        out, conflicts = {}, 0
+        disk = disk or {}
+        for sec in SECTIONS:
+            base = self._base.get(sec, {})
+            mine = dict(self.d.get(sec) or {})
+            dsk = disk.get(sec) or {}
+            res = {}
+            for k in set(mine) | set(dsk) | set(base):
+                m, dv = mine.get(k, self._MISSING), dsk.get(k, self._MISSING)
+                hb, hm, hd = base.get(k), self._h(m), self._h(dv)
+                if hm == hb:
+                    v = dv
+                elif hd == hb or hm == hd:
+                    v = m
+                else:
+                    v = m if m is not self._MISSING else dv
+                    conflicts += 1
+                if v is not self._MISSING:
+                    res[k] = v
+            out[sec] = res
+        return out, conflicts
+
+    def _write(self, d: dict):
+        """Write the whole file atomically (unique temp file, flush to disk, then rename), keep the previous file and one copy a day."""
+        payload = None
+        for _ in range(5):
+            try:
+                payload = json.dumps(d, ensure_ascii=False, separators=(",", ":"), default=str)
+                break
+            except RuntimeError:                         # a section changed size while it was being written out
+                time.sleep(0.01)
+        if payload is None:
+            payload = json.dumps(copy.deepcopy(d), ensure_ascii=False, separators=(",", ":"), default=str)
+        tmp = self.dir / f"library.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())
-            if self.file.exists():
+            if self._read(self.file) is not None:        # keep the last good file as the backup - never a damaged one
                 try:
                     (self.dir / "library.bak.json").write_bytes(self.file.read_bytes())
                 except Exception:
                     pass
             os.replace(tmp, self.file)
-            back = json.loads(self.file.read_text(encoding="utf-8"))
-            ok = all(len(back.get(k, {})) == len(self.d.get(k, {})) for k in SECTIONS)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+        try:                                             # a copy a day (the day's latest, refreshed every 5 minutes), the last 14 days kept
+            bdir = self.dir / "backups"
+            bdir.mkdir(exist_ok=True)
+            today = bdir / f"library-{dt.date.today():%Y%m%d}.json"
+            if not today.exists() or time.time() - today.stat().st_mtime > 300:
+                today.write_text(payload, encoding="utf-8")
+                for old in sorted(bdir.glob("library-*.json"))[:-14]:
+                    old.unlink()
+        except Exception:
+            pass
+        return payload
+
+    def refresh(self) -> bool:
+        """Take in what other sessions / server processes saved since we last looked (no write). True when something came in."""
+        stamp = self._stamp()
+        if stamp is None or stamp == getattr(self, "_seen", None):
+            return False
+        try:
+            with self._locked():
+                disk = self._read(self.file)
+                if disk is None:
+                    return False
+                disk = self._upgrade(disk)
+                merged, _c = self._merge3(disk)
+                changed = any(merged[sec] != (self.d.get(sec) or {}) for sec in SECTIONS)
+                for sec in SECTIONS:
+                    self.d[sec] = merged[sec]
+                self._base = self._hashes(disk)           # what is on disk now; anything still only in memory is written by the next save
+                self._seen = self._stamp()
+                self._canon = None
+                if changed:
+                    self.rev += 1
+                return changed
+        except Exception:
+            return False
+
+    def save(self, merge: bool = True, bump: bool = True) -> bool:
+        """Save safely. merge=True (normal): only the entries this session changed, added or deleted are written; everyone else's saves are kept.
+        merge=False: the library in memory replaces the file exactly (restore from a backup, reset). True only if the file read back matches."""
+        try:
+            with self._locked():
+                hist = self.d.get("history", {})
+                if len(hist) > HISTORY_MAX:
+                    for k in sorted(hist)[:len(hist) - HISTORY_MAX]:
+                        hist.pop(k, None)
+                if merge:
+                    disk = self._read(self.file)
+                    if disk is not None:
+                        disk = self._upgrade(disk)
+                    merged, conflicts = self._merge3(disk)
+                    for sec in SECTIONS:
+                        self.d[sec] = merged[sec]
+                    if conflicts:
+                        self.note = f"{conflicts} entr{'y' if conflicts == 1 else 'ies'} had also been changed by someone else; yours were kept."
+                self.d["v"] = Library.VERSION
+                payload = self._write(self.d)
+                try:
+                    text = self.file.read_text(encoding="utf-8")
+                    ok = text == payload                    # the file holds exactly what was written (we hold the lock, so nobody else wrote since)
+                    back = json.loads(text)
+                except Exception:
+                    ok, back = False, None
+                self._base = self._hashes(back if back is not None else self.d)
+                self._seen = self._stamp()
             if bump:                                       # rev tells the app its cached results are out of date (new codes / mappings); logging an export must not
                 self.rev += 1
             self._canon = None
@@ -1414,7 +1607,7 @@ class Library:
             self.note = f"Could not save: {e}"
             return False
 
-    # -- learn (global, all accounts) -----------------------------------------------------------------------------------
+
     def learn_columns(self, mapping: dict, ignore: list | None = None) -> int:
         """Remember header -> field for every account. Headers in `ignore` are remembered as 'not used' ('-')."""
         n = 0
@@ -1497,7 +1690,7 @@ class Library:
 
     def delete_profile(self, name: str):
         self.d["profiles"].pop(name, None)
-        self.save(merge=False)
+        self.save()                                               # deletions are merged safely now
 
     def commit_profile(self, name: str, mapping: dict, S: dict, ov: dict, note: str = "", description: str | None = None, lob: str | None = None, bump: bool = True) -> dict:
         """Save the current session into an account profile: columns, assumptions and code choices. Raises the version and records what changed."""
@@ -1880,6 +2073,58 @@ class Library:
         self.save()
         return out
 
+    # -- location snapshots (one per export, for 'Since last time') ------------------------------------------------------
+    def _snap_dir(self, account: str) -> Path:
+        return self.dir / "snapshots" / (re.sub(r"[^A-Za-z0-9_-]+", "_", str(account)).strip("_").lower() or "account")
+
+    def save_location_snapshot(self, account: str, df: pd.DataFrame, meta: dict, keep: int = 20):
+        """Keep the exported locations in a small file of their own (not in library.json). The same locations exported again are not stored twice."""
+        try:
+            d = self._snap_dir(account)
+            d.mkdir(parents=True, exist_ok=True)
+            body = df[SNAP_COLS].to_csv(index=False).encode("utf-8")
+            sig = hashlib.sha256(body).hexdigest()[:16]
+            have = self.location_snapshots(account)
+            if have and have[0].get("sig") == sig:
+                return have[0]["path"]
+            stem = f"{dt.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+            tmp = d / (stem + ".tmp")
+            tmp.write_bytes(zlib.compress(body, 6))
+            os.replace(tmp, d / (stem + ".csv.z"))
+            (d / (stem + ".json")).write_text(json.dumps({**meta, "account": account, "on": _now(), "by": _who(), "sig": sig, "locations": int(len(df)),
+                                                          "tiv": float(df["tiv"].sum())}, default=str), encoding="utf-8")
+            for old in self.location_snapshots(account)[keep:]:
+                for f in (Path(old["path"]), Path(old["path"]).with_suffix("").with_suffix(".json")):
+                    try:
+                        f.unlink()
+                    except Exception:
+                        pass
+            return str(d / (stem + ".csv.z"))
+        except Exception as e:
+            self.note = f"Could not keep the locations for next time: {e}"
+            return None
+
+    def location_snapshots(self, account: str) -> list:
+        """Snapshots of an account, newest first: their details plus 'path'."""
+        d = self._snap_dir(account)
+        out = []
+        if d.exists():
+            for f in sorted(d.glob("*.csv.z"), reverse=True):
+                try:
+                    meta = json.loads(f.with_suffix("").with_suffix(".json").read_text(encoding="utf-8"))
+                except Exception:
+                    meta = {}
+                out.append({**meta, "path": str(f)})
+        return out
+
+    @staticmethod
+    def load_location_snapshot(path: str) -> pd.DataFrame:
+        txt = zlib.decompress(Path(path).read_bytes())
+        df = pd.read_csv(io.BytesIO(txt), dtype=str, keep_default_na=False)
+        for c in ("building", "contents", "bi", "tiv", "year", "stories", "lat", "lon"):
+            df[c] = pd.to_numeric(df[c].replace("", np.nan), errors="coerce")
+        return df[SNAP_COLS]
+
     # -- repository of fixes -------------------------------------------------------------------------------------------
     def fixes_for(self, account: str) -> list:
         """Remembered fixes that apply to this account (its own, and those kept for every account)."""
@@ -1896,7 +2141,7 @@ class Library:
     def delete_fixes(self, keys) -> int:
         fx = self.d.setdefault("fixes", {})
         n = sum(1 for k in keys if fx.pop(k, None) is not None)
-        self.save(merge=False)                                    # a merge would bring the deleted fixes back from disk
+        self.save()                                                # a deletion is kept by the merge (it is not brought back from disk)
         return n
 
     def change_fix(self, key: str, scope: str | None = None, value: str | None = None) -> bool:
@@ -1917,7 +2162,7 @@ class Library:
         e["on"], e["by"] = _now(), _who()
         fx.pop(key, None)
         fx[fix_key(e)] = e
-        self.save(merge=False)
+        self.save()
         return True
 
     def backup_bytes(self) -> bytes:
@@ -2971,6 +3216,8 @@ _VALS = ["Building Value", "Content Value", "BI Value"]
 _ADDR = ["Street_Description", "City_Description", "State_Description", "Postalcode_Original"]
 _DATES = ["Incep_Description", "Exp_Description"]
 
+RENEWAL_JUMP, RENEWAL_MIN, RENEWAL_MOVE_KM = 0.25, 50_000.0, 1.0
+
 # id: (severity, name, what it means, how to fix, editable fields, one-click actions)
 CHECKS = {
     "Q01": ("Critical", "Street address or coordinates mapped",
@@ -3072,6 +3319,14 @@ CHECKS = {
     "Q45": ("Info", "Remembered fixes applied", "Corrections saved from earlier SOVs of this account were made again on matching rows - the same address, policy or text. "
             "They are listed on the Corrections sheet with when and by whom they were saved.",
             "Nothing needed. To stop one, delete it or narrow it in Library > Fixes; to correct it, edit the row here (your correction wins).", [], [{"kind": "goto", "label": "Go to Library", "page": "Library"}]),
+    "Q46": ("Warning", "Value changed a lot since last time", f"The location's TIV moved by {RENEWAL_JUMP:.0%} or more (and at least {RENEWAL_MIN:,.0f}) against the same address in the last export "
+            "of this account (or the LOC file you compared with). Usually a typo, a value in the wrong column, a missing contents or BI value, or a real change worth knowing about.",
+            "Check the values. If the change is real, accept the warning.", _VALS, []),
+    "Q47": ("Warning", "Building details changed since last time", "Construction, occupancy, year built or stories differ from the same address last time, or the coordinates moved more than "
+            f"{RENEWAL_MOVE_KM:g} km. Buildings rarely change: it is usually a different description in the SOV or a mapping that changed.",
+            "Check which is right ('Since last time' shows both). Correct this year's value, or accept the warning.", ["BLDGCLASS", "OCCTYPE", "Yearbuilt description", "No of stories description", "Lat", "Long"], []),
+    "Q48": ("Info", "New locations since last time", "These addresses were not in the last export of this account. Locations that have gone are listed on the 'Since last time' tab.",
+            "Nothing needed - worth a glance for duplicates of an existing location with a slightly different address.", [], []),
     "Q41": ("Warning", "Account / insured name 60 characters or fewer", "The account (insured) name is longer than 60 characters. The Excel tool failed these; RMS can reject or cut them.",
             "Cut the name to 60 characters at a whole word. It is saved as a text rule with the account.", [],
             [{"kind": "text_preset", "label": "Cut the account name to 60 characters at a whole word (saved as a text rule)", "preset": "Insured / account name at most 60 characters"}]),
@@ -3412,7 +3667,169 @@ def _empty_build(raw, raw_src, mapping_src, S, project, lib, ov, removed, n_raw,
             "n_nonmod_rows": n_nonmod, "total_rows": total_rows, "settings": S, "default_codes": bool(S["use_default_codes"]), "empty": True}
 
 
-def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library, overrides: dict | None = None, edits: dict | None = None) -> dict:
+# ---- since last time: location by location -----------------------------------------------------------------------------
+# Every export keeps a small copy of its locations (address, values, codes, year, stories, coordinates). The next SOV of the account is matched
+# to it by address, so real changes stand out: values that jump, locations that are new or gone, construction / occupancy / year / stories that changed,
+# coordinates that moved. Most cleansing mistakes show up as a change nobody can explain.
+SNAP_COLS = ["key", "pol", "locnum", "street", "city", "state", "zip", "building", "contents", "bi", "tiv", "con", "occ", "year", "stories", "lat", "lon"]
+
+
+_STREET_WORDS = {"STREET": "ST", "AVENUE": "AVE", "AV": "AVE", "ROAD": "RD", "DRIVE": "DR", "BOULEVARD": "BLVD", "LANE": "LN", "COURT": "CT", "PLACE": "PL",
+                 "HIGHWAY": "HWY", "PARKWAY": "PKWY", "CIRCLE": "CIR", "TERRACE": "TER", "SQUARE": "SQ", "TRAIL": "TRL", "NORTH": "N", "SOUTH": "S", "EAST": "E",
+                 "WEST": "W", "NORTHEAST": "NE", "NORTHWEST": "NW", "SOUTHEAST": "SE", "SOUTHWEST": "SW", "APT": "", "STE": "", "APARTMENT": "", "RM": "", "ROOM": ""}
+
+
+def _norm_street(x) -> str:
+    """One spelling for an address, so last year's cleaned LOC and this year's raw SOV meet: no punctuation, no Suite / Unit / Floor words, ST for STREET ..."""
+    t = clean_text(str(x or ""), strip_units=True).upper().replace("#", " ")
+    t = re.sub(r"[^A-Z0-9 ]+", " ", t)
+    return " ".join(w for w in (_STREET_WORDS.get(w, w) for w in t.split()) if w)
+
+
+def _addr_key(street: pd.Series, zipc: pd.Series, city: pd.Series) -> pd.Series:
+    st_ = uniq_map(street.fillna("").astype(str), _norm_street)
+    z = zipc.fillna("").astype(str).map(lambda x: _fix_norm(us_zip5(x)) if x else "")
+    place = z.where(z != "", city.fillna("").astype(str).map(_fix_norm))
+    return (st_ + " / " + place).where(st_ != "", "")
+
+
+def location_snapshot(work: pd.DataFrame) -> pd.DataFrame:
+    """The cleansed locations in the small form kept with each export."""
+    w = work
+    out = pd.DataFrame({"pol": w["ACCNTNUM"].astype(str), "locnum": w["LOCNUM"].astype(str), "street": w["Street (SOV)"].astype(str), "city": w["City (SOV)"].astype(str),
+                        "state": w["ST"].astype(str), "zip": w["ZIP"].astype(str), "building": w["Building"].astype(float), "contents": w["Contents"].astype(float),
+                        "bi": w["BI"].astype(float), "tiv": w["TIV"].astype(float), "con": w["BLDGCLASS"].astype(str), "occ": w["OCCTYPE"].astype(str),
+                        "year": pd.to_numeric(w["Year built"], errors="coerce"), "stories": pd.to_numeric(w["Stories"], errors="coerce"),
+                        "lat": pd.to_numeric(w["LAT"], errors="coerce"), "lon": pd.to_numeric(w["LON"], errors="coerce")})
+    out.insert(0, "key", _addr_key(out["street"], out["zip"], out["city"]).values)
+    return out[SNAP_COLS].reset_index(drop=True)
+
+
+def loc_file_to_snapshot(data: bytes, name: str) -> pd.DataFrame:
+    """Last year's RMS LOC file (csv, txt or xlsx, any of the app's layouts) in the snapshot form. Storm-surge / fire-following copies (_SS, _FF) are left out."""
+    if name.lower().endswith((".xlsx", ".xlsm")):
+        grid = pd.read_excel(io.BytesIO(data), header=None, dtype=object, engine="openpyxl", keep_default_na=False)
+    else:
+        grid = None
+        for enc in ("utf-8-sig", "cp1252", "latin-1"):
+            try:
+                grid = pd.read_csv(io.BytesIO(data), header=None, dtype=str, keep_default_na=False, encoding=enc, sep=None, engine="python")
+                break
+            except UnicodeDecodeError:
+                continue
+        if grid is None:
+            raise ValueError("Could not read the file.")
+    hi = next((i for i in range(min(30, len(grid))) if "ACCNTNUM" in [cell_str(v).upper() for v in grid.iloc[i].tolist()]), None)
+    if hi is None:
+        raise ValueError("No ACCNTNUM column - this does not look like an RMS LOC file.")
+    df = grid.iloc[hi + 1:].copy()
+    df.columns = [cell_str(v).upper() for v in grid.iloc[hi].tolist()]
+    df = df.loc[:, ~pd.Index(df.columns).duplicated()].map(cell_str)
+    df = df[(df["ACCNTNUM"] != "") & ~df["ACCNTNUM"].str.upper().str.endswith(("_SS", "_FF"))].reset_index(drop=True)
+
+    def col(c):
+        return df[c] if c in df.columns else pd.Series([""] * len(df), index=df.index)
+
+    def num(c):
+        return uniq_map(col(c), parse_num).astype(float)
+    per = {p: (num(p + "CV1VAL").fillna(0), num(p + "CV2VAL").fillna(0), num(p + "CV3VAL").fillna(0)) for p, _, _ in PERILS}
+    tot = pd.concat([a + b + c for a, b, c in per.values()], axis=1).max(axis=1) if len(df) else pd.Series(dtype=float)
+    bld = pd.concat([v[0] for v in per.values()], axis=1).max(axis=1) if len(df) else pd.Series(dtype=float)
+    cnt = pd.concat([v[1] for v in per.values()], axis=1).max(axis=1) if len(df) else pd.Series(dtype=float)
+    bi_ = pd.concat([v[2] for v in per.values()], axis=1).max(axis=1) if len(df) else pd.Series(dtype=float)
+    state = col("STATECODE").where(col("STATECODE") != "", col("STATE"))
+    out = pd.DataFrame({"pol": col("ACCNTNUM"), "locnum": col("LOCNUM"), "street": col("STREETNAME"), "city": col("CITY"), "state": state, "zip": col("POSTALCODE"),
+                        "building": bld, "contents": cnt, "bi": bi_, "tiv": tot, "con": col("BLDGCLASS"), "occ": col("OCCTYPE"),
+                        "year": pd.to_numeric(uniq_map(col("YEARBUILT"), parse_year), errors="coerce"), "stories": num("NUMSTORIES"),
+                        "lat": num("LATITUDE"), "lon": num("LONGITUDE")})
+    out.insert(0, "key", _addr_key(out["street"], out["zip"], out["city"]).values)
+    return out[SNAP_COLS].reset_index(drop=True)
+
+
+def _km(lat1, lon1, lat2, lon2):
+    r = np.pi / 180
+    a = np.sin((lat2 - lat1) * r / 2) ** 2 + np.cos(lat1 * r) * np.cos(lat2 * r) * np.sin((lon2 - lon1) * r / 2) ** 2
+    return 2 * 6371.0 * np.arcsin(np.sqrt(a))
+
+
+def compare_locations(cur: pd.DataFrame, prev: pd.DataFrame, unknown_con: str = "0", unknown_occ: str = "0") -> dict:
+    """Match this SOV's locations to last time's by address (then coordinates, then policy + location number); several buildings at one address
+    are paired biggest to biggest. -> {'table', 'bridge', 'counts', 'jump', 'attr', 'new'} - the three masks are on cur's rows."""
+    def keys(d):
+        k = d["key"].astype(str).copy()
+        ll = ("LL:" + d["lat"].round(4).astype(str) + "," + d["lon"].round(4).astype(str)).where(d["lat"].notna() & d["lon"].notna(), "")
+        k = k.where(k != "", ll)
+        return k.where(k != "", "PL:" + d["pol"].astype(str).map(_fix_norm) + "|" + d["locnum"].astype(str))
+    c = cur.copy()
+    p = prev.copy()
+    c["_k"], p["_k"] = keys(c), keys(p)
+    c["_i"] = np.arange(len(c))
+    c["_r"] = c.groupby("_k")["tiv"].rank(method="first", ascending=False)
+    p["_r"] = p.groupby("_k")["tiv"].rank(method="first", ascending=False)
+    m = c.merge(p, on=["_k", "_r"], how="outer", suffixes=("", "_p"), indicator=True)
+    both = m["_merge"] == "both"
+    tiv_c, tiv_p = m["tiv"].fillna(0.0), m["tiv_p"].fillna(0.0)
+    diff = tiv_c - tiv_p
+    pct = pd.Series(np.where(tiv_p > 0, diff / tiv_p.where(tiv_p > 0, 1), np.nan), index=m.index)
+    jump = both & (diff.abs() >= RENEWAL_MIN) & ((pct.abs() >= RENEWAL_JUMP) | (tiv_p <= 0))
+
+    def changed(a, b, unknown=None):
+        a_, b_ = m[a].astype(str).str.strip(), m[b].astype(str).str.strip()
+        ok = both & (a_ != "") & (b_ != "") & (a_ != "nan") & (b_ != "nan")
+        if unknown is not None:
+            ok &= (a_ != str(unknown)) & (b_ != str(unknown))
+        return ok & (a_ != b_)
+    ch_con, ch_occ = changed("con", "con_p", unknown_con), changed("occ", "occ_p", unknown_occ)
+    ch_yr = both & m["year"].notna() & m["year_p"].notna() & (m["year"] != m["year_p"])
+    ch_st = both & (m["stories"].fillna(0) > 0) & (m["stories_p"].fillna(0) > 0) & (m["stories"] != m["stories_p"])
+    dist = pd.Series(_km(m["lat"], m["lon"], m["lat_p"], m["lon_p"]), index=m.index)
+    moved = both & dist.notna() & (dist > RENEWAL_MOVE_KM)
+    attr = ch_con | ch_occ | ch_yr | ch_st | moved
+
+    def fmt_n(v):
+        return "" if v != v else f"{v:,.0f}"
+    what = [""] * len(m)
+    for i in np.flatnonzero((jump | attr).values):           # text only for the rows that changed
+        w_ = []
+        if jump.iat[i]:
+            w_.append(f"Value {pct.iat[i]:+.0%}" if pct.iat[i] == pct.iat[i] else "Value was 0")
+        if ch_con.iat[i]:
+            w_.append(f"Construction {m['con_p'].iat[i]} -> {m['con'].iat[i]}")
+        if ch_occ.iat[i]:
+            w_.append(f"Occupancy {m['occ_p'].iat[i]} -> {m['occ'].iat[i]}")
+        if ch_yr.iat[i]:
+            w_.append(f"Year built {fmt_n(m['year_p'].iat[i]).replace(',', '')} -> {fmt_n(m['year'].iat[i]).replace(',', '')}")
+        if ch_st.iat[i]:
+            w_.append(f"Stories {fmt_n(m['stories_p'].iat[i])} -> {fmt_n(m['stories'].iat[i])}")
+        if moved.iat[i]:
+            w_.append(f"Moved {dist.iat[i]:,.1f} km")
+        what[i] = "; ".join(w_)
+    m["What changed"] = what
+    status = np.where(m["_merge"] == "left_only", "New", np.where(m["_merge"] == "right_only", "Gone", np.where(jump | attr, "Changed", "Same")))
+    m["Status"] = status
+    tab = pd.DataFrame({"Status": m["Status"], "Policy": m["pol"].fillna(""), "Policy last time": m["pol_p"].fillna(""), "Loc no.": m["locnum"].fillna(m["locnum_p"]),
+                        "Street": m["street"].fillna(m["street_p"]), "City": m["city"].fillna(m["city_p"]), "State": m["state"].fillna(m["state_p"]),
+                        "ZIP": m["zip"].fillna(m["zip_p"]), "TIV last time": m["tiv_p"], "TIV now": m["tiv"], "Change": np.where(m["_merge"] == "right_only", -tiv_p, diff),
+                        "Change %": pct * 100, "What changed": m["What changed"], "_i": m["_i"]})
+    order = {"Changed": 0, "New": 1, "Gone": 2, "Same": 3}
+    tab = tab.assign(_o=tab["Status"].map(order), _a=tab["Change"].abs()).sort_values(["_o", "_a"], ascending=[True, False]).drop(columns=["_o", "_a"]).reset_index(drop=True)
+    n = len(c)
+
+    def on_cur(mask):
+        out = np.zeros(n, dtype=bool)
+        idx = m.loc[mask & m["_i"].notna(), "_i"].astype(int).values
+        out[idx] = True
+        return pd.Series(out)
+    new_m = m["_merge"] == "left_only"
+    bridge = {"last": float(p["tiv"].sum()), "gone": float(tiv_p[m["_merge"] == "right_only"].sum()), "new": float(tiv_c[new_m].sum()),
+              "change": float(diff[both].sum()), "now": float(c["tiv"].sum())}
+    counts = {"same": int((m["Status"] == "Same").sum()), "changed": int((m["Status"] == "Changed").sum()), "new": int(new_m.sum()),
+              "gone": int((m["_merge"] == "right_only").sum()), "last": int(len(p)), "now": int(n)}
+    return {"table": tab, "bridge": bridge, "counts": counts, "jump": on_cur(jump), "attr": on_cur(attr), "new": on_cur(new_m)}
+
+
+def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library, overrides: dict | None = None, edits: dict | None = None,
+          prior: dict | None = None) -> dict:
     t0 = time.time()
     ov = overrides or {}
     S = {**DEFAULTS, **(S or {})}
@@ -4095,6 +4512,19 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     add("Q42", ded_bad)
     add("Q43", ded_assumed, note=("For example: " + "; ".join(ex_notes)) if ex_notes else "")
     add("Q44", date_order["rows"], note=date_order["note"])
+    renewal = None
+    if prior is not None and isinstance(prior.get("df"), pd.DataFrame) and len(prior["df"]) and n:
+        try:
+            renewal = compare_locations(location_snapshot(work), prior["df"], ucon, uocc)
+            renewal["label"] = prior.get("label", "last time")
+        except Exception as e_:                                   # a comparison problem must never stop the cleanse
+            renewal = {"error": str(e_), "label": prior.get("label", "last time")}
+    rn_ok = renewal is not None and "error" not in renewal
+    lab_ = renewal["label"] if renewal else ""
+    add("Q46", renewal["jump"] if rn_ok else None, note=f"Compared with {lab_}." if rn_ok else "")
+    add("Q47", renewal["attr"] if rn_ok else None, note=f"Compared with {lab_}." if rn_ok else "")
+    add("Q48", renewal["new"] if rn_ok else None, flag=False,
+        note=(f"Compared with {lab_}: {renewal['counts']['new']} new, {renewal['counts']['gone']} gone, {renewal['counts']['changed']} changed. See the 'Since last time' tab." if rn_ok else ""))
     fix_rows = R["_id"].isin(list(fix_used))
     add("Q45", fix_rows, flag=False, note=(f"{len(used_keys)} remembered fix(es) changed {len(fix_log)} value(s) on {int(fix_rows.sum())} row(s). Each is listed on the Corrections sheet; "
                                           "manage them in Library > Fixes.") if fix_rows.any() else "")
@@ -4201,7 +4631,7 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
         tables[kind] = gb
     tables["sec_unmapped"] = pd.DataFrame(sec_unmapped, columns=["modifier", "desc", "locs"]) if sec_unmapped else pd.DataFrame(columns=["modifier", "desc", "locs"])
 
-    return {"fix_used": fix_used, "work": work, "loc": loc, "acc": acc_df, "pol": pol, "qc": qc, "issues": issues, "recon": recon, "control": control, "sec_used": {k: v for k, v in sec_used.items() if v}, "tables": tables, "edit_log": edit_log,
+    return {"renewal": renewal, "fix_used": fix_used, "work": work, "loc": loc, "acc": acc_df, "pol": pol, "qc": qc, "issues": issues, "recon": recon, "control": control, "sec_used": {k: v for k, v in sec_used.items() if v}, "tables": tables, "edit_log": edit_log,
             "books": books, "covered": {k: int(v.sum()) for k, v in covered.items()}, "seconds": round(time.time() - t0, 2),
             "n_nonmod_rows": int(nonmod.sum()), "total_rows": total_rows, "settings": S, "default_codes": bool(S["use_default_codes"])}
 
@@ -4952,6 +5382,11 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
     qc = res["qc"].copy()
     qc["Accepted"] = qc["ID"].map(lambda i: ("Yes - " + accepted[i]) if i in accepted else "")
     sheets.append(sheet_from_df("QC", qc))
+    rn = res.get("renewal")
+    if rn and "table" in rn:
+        t_ = rn["table"].copy()
+        t_.insert(1, "Excel row", t_["_i"].map(lambda i: res["work"]["_row"].iat[int(i)] if i == i else ""))
+        sheets.append(sheet_from_df("Since last time", t_.drop(columns=["_i"])))
     sheets.append(sheet_from_df("Corrections", pd.DataFrame(res["edit_log"], columns=["Excel row", "Field", "SOV value", "New value", "Source"]).fillna("")))
     if snap:
         sheets.append(_mapping_sheet(snap))
@@ -5814,6 +6249,7 @@ def init_state():
     if "lib" not in ss:
         ss["lib"] = get_library()
         ss["S"] = {**DEFAULTS, **{k: v for k, v in ss["lib"].d.get("prefs", {}).items() if k in PROFILE_KEYS}}
+    ss["lib"].refresh()                                  # pick up what colleagues saved (other server processes) - a quick look at the file's date unless it changed
     for k, v in (("page", "Upload"), ("raw", None), ("raw_info", []), ("file_name", ""), ("file_id", None), ("mapping", {}), ("map_src", {}),
                  ("map_ver", 0), ("project", {**PROJECT_DEFAULTS, "prepared_by": _who()}), ("ov", {"con": {}, "occ": {}, "sec": {}}),
                  ("edit_rev", 0), ("res", None), ("res_sig", None), ("exp", {}), ("msg", None), ("file_bytes", None), ("sheets", []),
@@ -5871,14 +6307,54 @@ def eff_ov() -> dict:
     return merge_overrides(profile_overrides(cur_profile()), st.session_state.ov)
 
 
+def snapshot_account():
+    """The name the exported locations are kept under: the account, or the project name when no account is chosen."""
+    ss = st.session_state
+    if real_account():
+        return ss.S.get("profile")
+    nm = slug(ss.project.get("name", ""), "")
+    return ("project " + nm) if nm else None
+
+
+def current_prior():
+    """What this SOV is compared with on 'Since last time': by default the newest export of the account made from a different SOV file."""
+    ss = st.session_state
+    sel = ss.get("prior_sel", "auto")
+    if sel == "none":
+        return None
+    if sel == "upload":
+        return ss.get("prior_upload")
+    acct = snapshot_account()
+    if not acct:
+        return None
+    snaps = ss.lib.location_snapshots(acct)
+    if sel == "auto":
+        snaps = [x for x in snaps if not ss.get("file_sha") or x.get("file_sha") != ss.get("file_sha")]
+    else:
+        snaps = [x for x in snaps if x["path"] == sel]
+    if not snaps:
+        return None
+    meta = snaps[0]
+    cache = ss.setdefault("prior_cache", {})
+    if meta["path"] not in cache:
+        try:
+            cache.clear()
+            cache[meta["path"]] = Library.load_location_snapshot(meta["path"])
+        except Exception:
+            return None
+    label = f"the export of {str(meta.get('on', ''))[:10]}" + (f" ({meta.get('file')})" if meta.get("file") else "")
+    return {"df": cache[meta["path"]], "label": label, "id": meta["path"]}
+
+
 def get_result():
     ss = st.session_state
     S = {k: v for k, v in ss.S.items() if k not in ("ss_ff", "export_format", "export_layout", "file_loc", "file_acc")}
-    sig = json.dumps([ss.file_id, sorted(ss.mapping.items()), S, ss.project, eff_ov(), ss.lib.rev, ss.raw_info, ss.edits], sort_keys=True, default=str)
+    prior = current_prior()
+    sig = json.dumps([ss.file_id, sorted(ss.mapping.items()), S, ss.project, eff_ov(), ss.lib.rev, ss.raw_info, ss.edits, (prior or {}).get("id")], sort_keys=True, default=str)
     h = hashlib.md5(sig.encode()).hexdigest()
     if ss.res_sig != h or ss.res is None:
         with st.spinner("Cleansing the SOV..."):
-            ss.res = build(ss.raw, ss.mapping, ss.S, ss.project, ss.lib, eff_ov(), ss.edits)
+            ss.res = build(ss.raw, ss.mapping, ss.S, ss.project, ss.lib, eff_ov(), ss.edits, prior=prior)
         ss.res_sig = h
         ss.exp = {}
     return ss.res
@@ -7388,10 +7864,14 @@ def page_check():
           ("Must fix", f"{fails}", "critical checks", "bad" if fails else "good"), ("Worth a look", f"{open_w}", "open warnings", "warn" if open_w else "good"),
           ("Corrections", f"{n_cells}", "made by you", ""), ("Coordinates", f"{geo:.0%}", "of locations", "good" if geo > .95 else "")])
     compare_with_last(res)
-    tabs = st.tabs(["Fix issues", "Exposure", "Reconciliation", "Control totals", "All checks", "Coordinates (optional)"])
+    rn_ = res.get("renewal")
+    tabs = st.tabs(["Fix issues", "Since last time" + (f" ({rn_['counts']['changed'] + rn_['counts']['new'] + rn_['counts']['gone']})" if rn_ and "counts" in rn_ else ""),
+                    "Exposure", "Reconciliation", "Control totals", "All checks", "Coordinates (optional)"])
     with tabs[0]:
         fix_tab(res)
     with tabs[1]:
+        renewal_tab(res)
+    with tabs[2]:
         c1, c2 = st.columns(2, gap="large")
         with c1:
             st.markdown("**Top 10 locations by TIV**")
@@ -7409,14 +7889,14 @@ def page_check():
                     st.bar_chart(d)
             if res.get("default_codes"):
                 st.markdown(f'<p class="note">The account uses one construction ({ss.S["default_con"]}) and occupancy ({ss.S["default_occ"]}) code for every location, so there is no split by code.</p>', unsafe_allow_html=True)
-    with tabs[2]:
+    with tabs[3]:
         rows = [("SOV rows", f"{r['SOV rows']:,}"), ("Cleansed rows", f"{r['Cleansed rows']:,}"), ("Difference in location count", f"{r['Row difference']:,}"),
                 ("SOV TIV (mapped value columns)", f"{r['SOV TIV (mapped value columns)']:,.0f}"), ("Cleansed TIV", f"{r['Cleansed TIV']:,.0f}"),
                 ("Difference in TIV", f"{r['TIV difference']:,.0f}"), ("Prorated TIV", f"{r['Prorated TIV']:,.0f}"), ("Prorated TIV (%)", f"{r['Prorated %']:.2f}%"),
                 ("Blanket TIV added", f"{r['Blanket TIV']:,.0f}"), ("Building", f"{r['Building']:,.0f}"), ("Contents", f"{r['Contents']:,.0f}"), ("Business income", f"{r['BI']:,.0f}"),
                 ("Reason", r["Reasons"])]
         show_df(pd.DataFrame(rows, columns=["Item", "Value"]))
-    with tabs[3]:
+    with tabs[4]:
         st.markdown('<p class="note">Locations, accounts, TIV and premium from the SOV as received, through the cleansed data, to the final LOC and ACC files as they will be exported '
                     '(with the file settings chosen on Export).</p>', unsafe_allow_html=True)
         fc = st.session_state.get("final_cache")
@@ -7428,7 +7908,7 @@ def page_check():
             if st.button("Calculate control totals", key="ct_calc", type="primary"):
                 get_final(res)
                 st.rerun()
-    with tabs[4]:
+    with tabs[5]:
         only = st.checkbox("Hide passing checks", True)
         t = qc.copy()
         t.loc[t["ID"].isin(ss.ack) & ~t["Status"].isin(["PASS", "OFF"]), "Status"] = "ACCEPTED"
@@ -7442,9 +7922,68 @@ def page_check():
         show_df(tt[cols].rename(columns={"_row": "Excel row"}).head(2000))
         if len(tt):
             st.download_button("Download these rows (CSV)", csv_bytes(tt[cols].rename(columns={"_row": "Excel row"})), "issues.csv", "text/csv")
-    with tabs[5]:
+    with tabs[6]:
         geo_tab(res)
     footer_nav("Review", "Export", "Next: export")
+
+
+def renewal_tab(res):
+    """Check & fix > Since last time: this SOV against the last export of the account (or a LOC file), location by location."""
+    ss = st.session_state
+    acct = snapshot_account()
+    snaps = ss.lib.location_snapshots(acct) if acct else []
+    opts = ["auto"] + [x["path"] for x in snaps] + ["upload", "none"]
+
+    def lab(o):
+        if o == "auto":
+            return "The last export of this account (automatic)"
+        if o == "upload":
+            return "Last year's LOC file - upload it"
+        if o == "none":
+            return "Do not compare"
+        m_ = next((x for x in snaps if x["path"] == o), {})
+        return f"Export of {str(m_.get('on', ''))[:16]}  ·  {m_.get('file', '')}  ·  {m_.get('locations', 0):,} locations  ·  TIV {money(m_.get('tiv', 0))}  ·  by {m_.get('by', '')}"
+    cur = ss.get("prior_sel", "auto")
+    cur = cur if cur in opts else "auto"
+    sel = st.selectbox("Compare with", opts, index=opts.index(cur), format_func=lab, key=f"prior_pick_{len(snaps)}")
+    if sel != cur:
+        ss.prior_sel = sel
+        st.rerun()
+    if sel == "upload":
+        up = st.file_uploader("Last year's LOC file (csv, txt or xlsx)", type=["csv", "txt", "xlsx", "xlsm"], key="prior_up")
+        if up is not None:
+            sha = hashlib.sha256(up.getvalue()).hexdigest()
+            if (ss.get("prior_upload") or {}).get("id") != sha:
+                try:
+                    ss.prior_upload = {"df": loc_file_to_snapshot(up.getvalue(), up.name), "label": f"the LOC file {up.name}", "id": sha}
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Could not read that file: {e}")
+    rn = res.get("renewal")
+    if not rn:
+        if sel == "none":
+            return
+        st.markdown('<p class="note">Nothing to compare with yet. ' + ('Every export of an account is kept (a small copy of its locations), so from the next SOV of '
+                    f'<b>{acct}</b> this tab shows what changed, location by location. ' if acct else 'Pick or name the account on Upload so its exports are kept. ') +
+                    'For the first time, choose <b>Last year\'s LOC file</b> above and upload it.</p>', unsafe_allow_html=True)
+        return
+    if "error" in rn:
+        st.warning(f"The comparison could not be made: {rn['error']}")
+        return
+    b, c = rn["bridge"], rn["counts"]
+    st.markdown(f"Compared with **{rn['label']}**: {c['last']:,} locations then, {c['now']:,} now - matched by address (then coordinates, then policy and location number).")
+    kpis([("TIV last time", money(b["last"]), f"{c['last']:,} locations", ""), ("Gone", money(-b["gone"]), f"{c['gone']:,} locations", "warn" if c["gone"] else ""),
+          ("New", money(b["new"]), f"{c['new']:,} locations", ""), ("Change on the same locations", money(b["change"]), f"{c['changed']:,} changed, {c['same']:,} the same", ""),
+          ("TIV now", money(b["now"]), f"{(b['now'] / b['last'] - 1):+.1%}" if b["last"] else "", "")])
+    show = st.multiselect("Show", ["Changed", "New", "Gone", "Same"], ["Changed", "New", "Gone"], key="rn_show")
+    t = rn["table"]
+    t = t[t["Status"].isin(show)].copy()
+    t.insert(1, "Excel row", t["_i"].map(lambda i: res["work"]["_row"].iat[int(i)] if i == i else None))
+    t = t.drop(columns=["_i"])
+    st.caption(f"{len(t):,} location(s). Values that moved {RENEWAL_JUMP:.0%} or more (and {RENEWAL_MIN:,.0f}+) are check Q46; construction, occupancy, year, stories or a move "
+               f"of more than {RENEWAL_MOVE_KM:g} km are Q47 - fix or accept them on 'Fix issues'.")
+    show_df(t.head(3000).style.format({"TIV last time": "{:,.0f}", "TIV now": "{:,.0f}", "Change": "{:+,.0f}", "Change %": "{:+.0f}%"}, na_rep=""))
+    st.download_button("Download the comparison (CSV)", csv_bytes(t), "since_last_time.csv", "text/csv")
 
 
 def geo_tab(res):
@@ -7539,6 +8078,9 @@ def log_export(kind, key):
                        "premium": float(ct["final_premium"]) if ct else float(res["control"]["cleansed_premium"]), "control_ok": bool(ct["ok"]) if ct else None,
                        "loc_sha256": (o.get("loc") or {}).get("sha256", ""), "acc_sha256": (o.get("acc") or {}).get("sha256", ""),
                        "corrections": int(sum(len(v) for v in ss.edits.values())), "files": kind})
+    acct = snapshot_account()
+    if acct and len(res["work"]):                              # kept for 'Since last time' on the account's next SOV
+        ss.lib.save_location_snapshot(acct, location_snapshot(res["work"]), {"file": ss.file_name, "file_sha": ss.get("file_sha"), "period": ss.project.get("period", "")})
 
 
 def page_export():
@@ -8041,6 +8583,8 @@ def page_library():
           ("Construction", f"{cnt['con']:,}", "descriptions", ""), ("Occupancy", f"{cnt['occ']:,}", "descriptions", ""), ("Roof and other", f"{cnt['sec']:,}", "codes", ""),
           ("Exports logged", f"{cnt['history']:,}", "history", "")])
     banner(f"Stored in <b>{lib.file}</b>. " + ("" if lib.persistent else f"<b>Warning:</b> {lib.note} Use Backup below after each session."), "info" if lib.persistent else "bad")
+    if lib.persistent and lib.note and lib.note not in ("STORE_DIR", "Home folder", "App folder", "Using the folder you chose."):
+        banner(f"<b>Note:</b> {lib.note} A copy of the library is kept every day in the <b>backups</b> folder next to it (the last 14 days).", "bad")
     c1, c2 = st.columns(2, gap="large")
     with c1:
         st.markdown("**Bring in your existing Repository workbook**")
