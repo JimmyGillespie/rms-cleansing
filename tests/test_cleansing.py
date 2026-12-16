@@ -157,3 +157,80 @@ def test_builtin_accounts_build(app):
         res = app.build(raw, mapping, S, dict(app.PROJECT_DEFAULTS), lib, app.profile_overrides(prof), {})
         loc, acc = app.final_frames(res, S)
         assert len(loc.columns) and len(acc.columns), name
+
+
+# ---- smart matching ---------------------------------------------------------------------------------------------------
+def _variants(d):
+    w = d.split()
+    return [" ".join(reversed(w)), d + " - 2 storey", "Bldg: " + d, d.replace("a", "", 1) if "a" in d else d + "x", d.lower().replace("and", "&")]
+
+
+def test_smart_matching_uses_what_people_coded(app):
+    lib = app.Library(tempfile.mkdtemp())
+    pairs = [(d, c) for d, c in app.seed()["con_map"] if len(d.split()) >= 2]
+    tot = right = 0
+    for d, c in pairs:
+        for v in _variants(d):
+            tot += 1
+            right += app.CodeBook("con", lib, {}, "0").resolve(v)[0] == c
+    assert right / tot >= 0.9                                   # 52% before smart matching
+
+
+def test_account_choice_is_learned_for_similar_wording(app):
+    lib = app.Library(tempfile.mkdtemp())
+    cb = app.CodeBook("con", lib, {app.norm_desc("Brick veneer over timber frame"): "1"}, "0")
+    code, src, conf = cb.resolve("Timber frame, brick veneer")
+    assert (code, src) == ("1", "Similar") and conf < 100        # used, and shown for review
+
+
+def test_everyday_terms_keep_the_curated_rules(app):
+    lib = app.Library(tempfile.mkdtemp())
+    for t, code in (("Frame", "1"), ("Joisted Masonry", None), ("Fire Resistive", None)):
+        r = app.CodeBook("con", lib, {}, "0").resolve(t)
+        assert r[1] != "Similar" or r[2] >= 72, t
+
+
+# ---- repository of fixes ----------------------------------------------------------------------------------------------
+def test_fixes_are_remembered_and_follow_the_address(app, demo):
+    lib, raw, mapping = demo
+    lib.create_profile("Acct")
+    S = {**app.DEFAULTS, "profile": "Acct"}
+    raw = raw.copy()
+    for j in (2, 7, 30):
+        raw.loc[j, "Deductible"] = "TBD"
+    res = app.build(raw, mapping, S, dict(app.PROJECT_DEFAULTS), lib, {}, {})
+    ids = res["work"]["_id"]
+    edits = {int(ids[j]): {"Deductible": "2500"} for j in (2, 7, 30)}
+    edits[int(ids[5])] = {"Yearbuilt description": "1987"}
+    ents = app.fix_entries_from_edits(raw, mapping, edits, "Acct")
+    assert {(e["f"], e["s"]) for e in ents} == {("Deductible", "value"), ("Yearbuilt description", "location")}
+    lib.remember_fixes(ents)
+    ren = raw.sample(frac=1, random_state=4).reset_index(drop=True)          # renewal: new policy numbers, new row order
+    ren["_id"] = range(len(ren))
+    ren["Policy No"] = ren["Policy No"].str.replace("POL", "REN")
+    res2 = app.build(ren, mapping, S, dict(app.PROJECT_DEFAULTS), lib, {}, {})
+    qc = res2["qc"].set_index("ID")
+    assert qc.loc["Q42", "Status"] == "PASS" and qc.loc["Q45", "Status"] == "INFO"
+    w = res2["work"]
+    j = w.index[w["Street (SOV)"] == raw.loc[5, "Address 1"]][0]
+    assert res2["loc"].at[j, "YEARBUILT"].endswith("1987")
+    other = app.build(ren, mapping, {**S, "profile": "General"}, dict(app.PROJECT_DEFAULTS), lib, {}, {})
+    assert other["qc"].set_index("ID").loc["Q45", "Status"] == "PASS"         # another account is not touched
+    k = next(iter(lib.d["fixes"]))
+    assert lib.delete_fixes([k]) == 1 and k not in lib.d["fixes"]
+
+
+# ---- columns recognised from their values ------------------------------------------------------------------------------
+def test_columns_recognised_from_values(app, demo):
+    lib, raw, _m = demo
+    cols = [c for c in raw.columns if c not in ("_row", "_id")]
+    base = app.suggest_mapping(cols, lib)
+    ren = {c: f"Field_{i}" for i, c in enumerate(cols)}
+    r2 = raw.rename(columns=ren)
+    samples = {c: [v for v in r2[c].drop_duplicates().tolist() if v] for c in ren.values()}
+    sug = app.suggest_mapping(list(ren.values()), lib, None, samples)
+    got = {c: sug[ren[c]][0] for c in cols if sug[ren[c]][0]}
+    assert len(got) >= 8
+    assert all(base[c][0] == f for c, f in got.items())                         # never a wrong field
+    with_headers = app.suggest_mapping(cols, lib, None, {c: [v for v in raw[c].tolist() if v] for c in cols})
+    assert with_headers == base                                                 # known headers are unchanged

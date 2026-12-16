@@ -42,9 +42,22 @@ import streamlit as st
 # Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
 # The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
 # ----------------------------------------------------------------------------------------------------------------------
-APP_VERSION = "2.10.0"
+APP_VERSION = "2.11.0"
 APP_DATE = "2026-12-16"
 CHANGELOG = [
+    ("2.11.0", "2026-12-16", [
+        "Smart matching for construction and occupancy. A description is now compared with everything a person has already coded - this account's choices, the shared library and other accounts' choices - "
+        "by its words and pieces of words, so typos, word order, abbreviations and extra words ('Wood frm', 'Masonry, joisted - 2 storey') no longer stop a match. Rare words count for more than common ones. "
+        "A close match ('Similar', 72% or more, with a clear lead over any other code) is used before the keyword rules; a looser one (62%+) only where no rule applies. Every Similar match is shown for review "
+        "with the description it was matched to ('Like'), and 'Confirm N suggested codes' saves them in one click. On a test of 675 reworded descriptions the right code went from 52% to 94%.",
+        "Repository of fixes. On Check & fix, 'Remember these corrections for next time' saves the corrections to the account. They are made again on the account's next SOV: for the same address "
+        "(street and ZIP or city, so a new policy number at renewal does not matter), the same policy, or - when you made the same change on several policies - the same text anywhere in the account. "
+        "Construction / occupancy codes and coordinates typed for a location are remembered too. A correction made in the session always wins. New check Q45 (info) and the Corrections sheet say which fixes were used, "
+        "when and by whom they were saved. Library > Fixes lists them: change what a fix sets or where it applies (up to every account), or delete it.",
+        "Columns recognised from their values. When a header is new to the app, the column is matched by what it holds - ZIP codes, states, countries, currencies, years, dates, "
+        "latitude / longitude (told apart as a pair) and construction or occupancy wording - and marked 'Recognised from the values' so you check it. Known headers are mapped exactly as before.",
+        "The library, fixes and history now record the person signed in to Posit Connect, not the server's account.",
+    ]),
     ("2.10.0", "2026-12-16", [
         "Deductibles are never silently 0. Text such as '2% / $25,000 min', '$1,000 AOP', '$2,500 per occurrence' and '5% (min $2,500)' was not understood and went into the files as a deductible of 0. "
         "It is now read: the amount or percentage is used, words such as AOP / per occurrence are ignored, and a split deductible such as '1,000 AOP / 5% Wind' or '$5,000 AOP; 2% Named Storm' gives 1,000 "
@@ -1200,6 +1213,14 @@ def norm_desc(s: str) -> str:
 # Library: everything the app learns, stored as JSON with atomic, verified writes
 # ----------------------------------------------------------------------------------------------------------------------
 def _who():
+    try:                                                     # Posit Connect tells the app who is signed in; the environment only knows the server's own account
+        cred = st.context.headers.get("Rstudio-Connect-Credentials")
+        if cred:
+            u = json.loads(cred).get("user")
+            if u:
+                return str(u)
+    except Exception:
+        pass
     for k in ("USERNAME", "USER", "LOGNAME"):
         if os.environ.get(k):
             return os.environ[k]
@@ -1210,7 +1231,7 @@ def _now():
     return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-SECTIONS = ("col_map", "con", "occ", "sec", "geo", "prefs", "profiles", "history")
+SECTIONS = ("col_map", "con", "occ", "sec", "geo", "prefs", "profiles", "history", "fixes")
 HISTORY_MAX = 500
 
 
@@ -1859,6 +1880,46 @@ class Library:
         self.save()
         return out
 
+    # -- repository of fixes -------------------------------------------------------------------------------------------
+    def fixes_for(self, account: str) -> list:
+        """Remembered fixes that apply to this account (its own, and those kept for every account)."""
+        return [dict(e, key=k) for k, e in (self.d.get("fixes") or {}).items() if e.get("a") in (account, "*")]
+
+    def remember_fixes(self, entries: list) -> int:
+        """Store fixes (from fix_entries_from_edits). The same fix saved again is updated, not duplicated."""
+        fx = self.d.setdefault("fixes", {})
+        for e in entries:
+            fx[fix_key(e)] = {**e, "by": _who(), "on": _now()}
+        self.save(bump=True)
+        return len(entries)
+
+    def delete_fixes(self, keys) -> int:
+        fx = self.d.setdefault("fixes", {})
+        n = sum(1 for k in keys if fx.pop(k, None) is not None)
+        self.save(merge=False)                                    # a merge would bring the deleted fixes back from disk
+        return n
+
+    def change_fix(self, key: str, scope: str | None = None, value: str | None = None) -> bool:
+        """Change where a fix applies (any scope it was created with the details for) or what it sets."""
+        fx = self.d.setdefault("fixes", {})
+        e = fx.get(key)
+        if e is None:
+            return False
+        e = dict(e)
+        if scope and scope != e.get("s"):
+            where = {"location": e.get("loc0", ""), "policy": e.get("pol0", ""), "value": "", "everywhere": ""}.get(scope)
+            if where is None or (scope in ("location", "policy") and not where):
+                return False
+            e["s"], e["w"] = scope, where
+            e["a"] = "*" if scope == "everywhere" else e.get("a0", e.get("a"))
+        if value is not None:
+            e["v"] = str(value)
+        e["on"], e["by"] = _now(), _who()
+        fx.pop(key, None)
+        fx[fix_key(e)] = e
+        self.save(merge=False)
+        return True
+
     def backup_bytes(self) -> bytes:
         return json.dumps(self.d, ensure_ascii=False, indent=1).encode("utf-8")
 
@@ -2183,7 +2244,54 @@ _SYN_C = [(k, re.compile(p, re.I)) for k, p in SYNONYMS]
 _MULTI_OK = {"Building Value", "Content Value", "BI Value", "Construction Description", "Occupancy Description"}   # may be suggested for several columns
 
 
-def suggest_mapping(columns: list, lib: Library, profile: dict | None = None):
+_YEAR_TEXT = re.compile(r"^(?:[A-Za-z]+\s+)?(?:18|19|20)\d{2}(?:\s*[/\-&]\s*(?:18|19|20)\d{2})?$")     # 1985, 1998/2005, built 1972 - not POL2005
+_GUESS_BOOKS = {}
+_ZIP_RX = re.compile(r"^\d{5}(-?\d{4})?-?$")
+_CCY_CODES = {"USD", "GBP", "EUR", "CAD", "AUD", "NZD", "CHF", "JPY", "SEK", "NOK", "DKK", "MXN", "BRL", "HKD", "SGD", "ZAR", "INR", "CNY"}
+
+
+def guess_field_from_values(values: list, lib: Library | None = None) -> tuple:
+    """What a column holds, judged from its values when the header says nothing the app knows. -> (field key, share of values that fit) or ('', 0).
+    Only patterns that are hard to mistake: ZIP codes, states, countries, currencies, years, dates, coordinates, construction / occupancy wording."""
+    vals = [str(v).strip() for v in values if str(v).strip()][:300]
+    vals = [v for v in vals if v.upper() not in ("N/A", "NA", "UNKNOWN", "UNK", "TBD", "-", "NONE")] or vals   # 'unknown' fits any column: leave it out of the vote
+    if len(vals) < 2:
+        return "", 0.0
+    n = len(vals)
+    sd = seed()
+
+    def share(fn):
+        return sum(1 for v in vals if fn(v)) / n
+    nums = [parse_num(v) for v in vals]
+    num_share = sum(1 for x in nums if x == x) / n
+    tests = []
+    tests.append(("Postalcode_Original", share(lambda v: bool(_ZIP_RX.match(v)))))
+    tests.append(("State_Description", share(lambda v: v.upper() in sd["state_code"] or v.lower() in sd["state_name"])))
+    tests.append(("Currency", share(lambda v: v.upper() in _CCY_CODES)))
+    tests.append(("Country Description", share(lambda v: (len(v) <= 3 and v.upper() in sd["country_iso"] and v.upper() not in sd["state_code"]) or strip_accents(v).lower() in sd["country_name"])))
+    tests.append(("Yearbuilt description", share(lambda v: bool(_YEAR_TEXT.match(v)) and all(1800 <= int(y) <= NOW_YEAR + 1 for y in re.findall(r"(?:18|19|20)\d{2}", v)))))
+    if num_share >= 0.9:
+        ok = [x for x in nums if x == x]
+        dec = sum(1 for v in vals if re.fullmatch(r"-?\d{1,3}\.\d{2,}", v)) / n
+        if dec >= 0.8 and all(-180 <= x <= 180 for x in ok) and np.mean([abs(x) for x in ok]) >= 5 and len(set(ok)) >= 3:
+            tests.append(("COORD", dec))                       # latitude or longitude: suggest_mapping tells them apart from the pair
+    else:
+        dates = share(lambda v: bool(_NUM_DATE.match(v)) or bool(_DATE_ISO.match(v)) or bool(re.fullmatch(r"\d{1,2}[- ][A-Za-z]{3}[- ]\d{2,4}", v)))
+        tests.append(("Incep_Description", dates))
+        if lib is not None:
+            uniq = list(dict.fromkeys(vals))[:120]
+            for kind, fk in (("con", "Construction Description"), ("occ", "Occupancy Description")):
+                ck = (id(lib), lib.rev, kind)
+                if _GUESS_BOOKS.get(kind, (None,))[0] != ck:            # one code book per library state, not one per column
+                    _GUESS_BOOKS[kind] = (ck, CodeBook(kind, lib, {}, "0"))
+                cb = _GUESS_BOOKS[kind][1]
+                hits = sum(1 for v in uniq if cb.resolve(v)[1] in ("Library", "Code list", "Similar", "Rule") and cb.resolve(v)[2] >= 75)
+                tests.append((fk, hits / len(uniq) * 0.95))
+    best = max(tests, key=lambda t: t[1]) if tests else ("", 0.0)
+    return (best[0], round(best[1], 2)) if best[1] >= 0.8 else ("", 0.0)
+
+
+def suggest_mapping(columns: list, lib: Library, profile: dict | None = None, samples: dict | None = None):
     """-> dict col -> (field_key or '', source)   source: 'Profile' (the account's own mapping), 'Library' (known), 'Similar' (close spelling), 'Suggested' (guess), ''"""
     out, taken = {}, set()
     pcols = (profile or {}).get("columns", {})
@@ -2222,6 +2330,26 @@ def suggest_mapping(columns: list, lib: Library, profile: dict | None = None):
                 taken.add(hit)
         else:
             out[c] = ("", "")
+    if samples:                                        # headers the app does not know: look at what the column holds
+        coords = []
+        for c in columns:
+            if out.get(c, ("", ""))[0] or out.get(c, ("", ""))[1] in ("Library", "Profile") or str(c).startswith("UNNAMED"):
+                continue                               # already mapped, or a person said 'not used'
+            fk, _sh = guess_field_from_values(samples.get(c) or [], lib)
+            if fk == "COORD":
+                coords.append(c)
+                continue
+            if fk == "Incep_Description" and "Incep_Description" in taken:
+                fk = "Exp_Description"
+            if fk and (fk in _MULTI_OK or fk not in taken):
+                out[c] = (fk, "Values")
+                if fk not in _MULTI_OK:
+                    taken.add(fk)
+        if len(coords) == 2 and "Lat" not in taken and "Long" not in taken:     # a pair of coordinate columns: longitude is the one further from 0 on average
+            mag = {c: np.nanmean([abs(parse_num(v)) for v in samples[c] if v]) for c in coords}
+            lo, la = sorted(coords, key=lambda c: -mag[c])
+            if any(abs(parse_num(v)) > 90 for v in samples[lo] if v) or (mag[lo] - mag[la] > 10):
+                out[la], out[lo] = ("Lat", "Values"), ("Long", "Values")
     return out
 
 
@@ -2285,6 +2413,78 @@ SINGLE_FAMILY_CODES = {"1"}
 MH_OK_OCC = {"1", "2", "3", "4", "8", "25", "40", "41", "42", "43"}      # residential, lodging, office, school
 
 
+class SmartMatcher:
+    """Finds the closest description a person has already coded - typos, word order, abbreviations and extra words do not matter.
+    Each description is broken into words and 3-letter pieces of words; pieces that are rare in the corpus count for more
+    (so 'joisted' decides, 'building' hardly matters). Scores are cosine similarity, 0 to 1.
+    best() also reports the best score for a DIFFERENT code, so a match is only trusted when it is a clear winner."""
+
+    def __init__(self, entries):
+        """entries: list of (normalised description, code, source label, weight 0-1). Earlier entries win ties (put the account's own first)."""
+        self.items, seen = [], set()
+        for nd, code, src, wt in entries:
+            if nd and code not in (None, "") and nd not in seen:
+                seen.add(nd)
+                self.items.append((nd, str(code), src, float(wt)))
+        feats = [self._feats(nd) for nd, *_ in self.items]
+        n = len(feats)
+        df = {}
+        for f in feats:
+            for k in f:
+                df[k] = df.get(k, 0) + 1
+        self.idf = {k: np.log((n + 1) / (v + 1)) + 1.0 for k, v in df.items()}
+        self.idf_new = np.log(n + 1) + 1.0
+        self.index = {}
+        for i, f in enumerate(feats):
+            for k, w in self._vec(f).items():
+                self.index.setdefault(k, []).append((i, w))
+        self._cache = {}
+
+    @staticmethod
+    def _feats(nd: str) -> dict:
+        f = {}
+        for w in nd.split():
+            f["w:" + w] = f.get("w:" + w, 0) + 2               # whole words count double
+            if not w.isdigit():
+                p = f"<{w}>"
+                for j in range(len(p) - 2):
+                    f[p[j:j + 3]] = f.get(p[j:j + 3], 0) + 1
+        return f
+
+    def _vec(self, f: dict) -> dict:
+        v = {k: x * self.idf.get(k, self.idf_new) for k, x in f.items()}
+        norm = float(np.sqrt(sum(x * x for x in v.values()))) or 1.0
+        return {k: x / norm for k, x in v.items()}
+
+    def best(self, nd: str):
+        """-> (code, score, runner-up score for another code, matched description, source) or None"""
+        if not self.items or not nd:
+            return None
+        if nd in self._cache:
+            return self._cache[nd]
+        acc = {}
+        for k, w in self._vec(self._feats(nd)).items():
+            for i, w2 in self.index.get(k, ()):
+                acc[i] = acc.get(i, 0.0) + w * w2
+        out = None
+        if acc:
+            ranked = sorted(acc.items(), key=lambda kv: (-kv[1] * self.items[kv[0]][3], kv[0]))
+            i1, s1 = ranked[0]
+            s1 *= self.items[i1][3]
+            code1 = self.items[i1][1]
+            s2 = 0.0
+            for i, s in ranked[1:]:
+                if self.items[i][1] != code1:
+                    s2 = s * self.items[i][3]
+                    break
+            out = (code1, float(min(s1, 1.0)), float(s2), self.items[i1][0], self.items[i1][2])
+        self._cache[nd] = out
+        return out
+
+
+SMART_HIGH, SMART_LOW, SMART_MARGIN = 0.72, 0.62, 0.06        # trusted before the keyword rules / used after them / clear-winner gap
+
+
 class CodeBook:
     """Resolves free-text construction / occupancy descriptions to RMS / ATC codes.
     Order: edits (this session + the account profile) -> library (learned + repository seed) -> official code list -> keyword rules -> fuzzy match."""
@@ -2302,6 +2502,16 @@ class CodeBook:
             self.ref_norm.setdefault(norm_desc(d), c)
         self.rules = _CON_RULES_C if kind == "con" else _OCC_RULES_C
         self._cache = {}
+        self.unknown_words = {"unknown", "unk", "not known", "tbd", "na", "n a"}
+        entries = [(nd, c, "this account", 1.0) for nd, c in self.ov.items()]                          # 1. what this account chose
+        entries += [(nd, e.get("c"), "library", 1.0) for nd, e in (lib.d.get(kind) or {}).items()]     # 2. the shared library
+        for pname, p_ in sorted((lib.d.get("profiles") or {}).items()):                                  # 3. what other accounts chose (a little less sure)
+            for nd, e in ((p_.get("codes") or {}).get(kind) or {}).items():
+                entries.append((nd, (e or {}).get("c"), f"account {pname}", 0.97))
+        entries = [e for e in entries if e[0] not in self.unknown_words and str(e[1]) != self.unknown]
+        self.smart = SmartMatcher(entries)                                                               # what people chose: trusted before the keyword rules
+        self.smart_all = SmartMatcher(entries + [(nd, c, "RMS code list", 1.0) for nd, c in self.ref_norm.items()])   # plus the official wording: after the rules
+        self.similar_to = {}                                                                              # nd -> the learned description it was matched to
 
     def label(self, code) -> str:
         code = str(code)
@@ -2327,14 +2537,22 @@ class CodeBook:
         elif nd in self.ref_norm:
             r = (self.ref_norm[nd], "Code list", 100)
         else:
-            if nd in ("unknown", "unk", "not known", "tbd", "na", "n a"):
+            if nd in self.unknown_words:
                 r = (self.unknown, "Unknown", 0)
+            sm = self.smart.best(nd) if r is None else None
+            if sm and sm[1] >= SMART_HIGH and sm[1] - sm[2] >= SMART_MARGIN:          # close to something a person has already coded: trusted before the keyword rules
+                r = (sm[0], "Similar", min(int(round(sm[1] * 100)), 99))
+                self.similar_to[nd] = f"{sm[3]} ({sm[4]})"
             if r is None:
                 sing = " ".join(t[:-1] if (len(t) > 3 and t.endswith("s") and not t.endswith("ss")) else t for t in nd.split())
                 for rx, code, score in self.rules:
                     if rx.search(nd) or rx.search(sing):
                         r = (code, "Rule", score)
                         break
+            sm2 = self.smart_all.best(nd) if r is None else None
+            if sm2 and sm2[1] >= SMART_LOW and sm2[1] - sm2[2] >= SMART_MARGIN:          # less close, or only like the official wording: still better than a spelling guess
+                r = (sm2[0], "Similar", int(round(sm2[1] * 100)))
+                self.similar_to[nd] = f"{sm2[3]} ({sm2[4]})"
             if r is None:
                 m = difflib.get_close_matches(nd, list(self.ref_norm), n=1, cutoff=0.76)
                 if m:
@@ -2851,6 +3069,9 @@ CHECKS = {
             "Save the order the data shows to the account, so the next SOV starts from it.", _DATES,
             [{"kind": "setting", "label": "Read text dates day first (dd/mm/yyyy) for this account", "set": {"dayfirst": True}},
              {"kind": "setting", "label": "Read text dates month first (mm/dd/yyyy) for this account", "set": {"dayfirst": False}}]),
+    "Q45": ("Info", "Remembered fixes applied", "Corrections saved from earlier SOVs of this account were made again on matching rows - the same address, policy or text. "
+            "They are listed on the Corrections sheet with when and by whom they were saved.",
+            "Nothing needed. To stop one, delete it or narrow it in Library > Fixes; to correct it, edit the row here (your correction wins).", [], [{"kind": "goto", "label": "Go to Library", "page": "Library"}]),
     "Q41": ("Warning", "Account / insured name 60 characters or fewer", "The account (insured) name is longer than 60 characters. The Excel tool failed these; RMS can reject or cut them.",
             "Cut the name to 60 characters at a whole word. It is saved as a text rule with the account.", [],
             [{"kind": "text_preset", "label": "Cut the account name to 60 characters at a whole word (saved as a text rule)", "preset": "Insured / account name at most 60 characters"}]),
@@ -2860,6 +3081,139 @@ CHECKS = {
 
 
 CHECKS = dict(sorted(CHECKS.items()))
+
+
+# ---- repository of fixes ------------------------------------------------------------------------------------------------
+# A correction made on Check & fix can be remembered, and is then made again on the next SOV of the account (the renewal, the next bordereau).
+# What it matches on is its scope: the same address, the same policy, the same text anywhere in the account, or in every account.
+FIX_SCOPES = {"location": "This location (same street and ZIP / city)", "policy": "This policy", "value": "Anywhere in this account with this text",
+              "everywhere": "Anywhere in every account with this text"}
+_FIX_CODE_SRC = {"BLDGCLASS": "Construction Description", "OCCTYPE": "Occupancy Description"}     # a row's code is remembered against its description
+
+
+def _fix_norm(x) -> str:
+    return re.sub(r"\s+", " ", str(x if x is not None else "")).strip().upper()
+
+
+def fix_key(e: dict) -> str:
+    return hashlib.md5(json.dumps([e.get("a"), e.get("f"), e.get("s"), e.get("w"), _fix_norm(e.get("o"))]).encode()).hexdigest()[:16]
+
+
+def field_text(raw: pd.DataFrame, mapping: dict, fk: str) -> pd.Series:
+    """The SOV text of a field as one string per row (several columns joined with ' | ', as the corrections log shows them)."""
+    cols = [c for c, k in mapping.items() if k == fk and c in raw.columns]
+    if not cols:
+        return pd.Series([""] * len(raw), index=raw.index)
+    out = raw[cols[0]].astype(str)
+    for c in cols[1:]:
+        t = raw[c].astype(str)
+        out = (out + " | " + t).where((out != "") & (t != ""), out + t)
+    return out
+
+
+def fix_row_keys(raw: pd.DataFrame, mapping: dict) -> tuple:
+    """-> (location key, policy key) per row. The location is the street plus ZIP (or city), so it survives a new policy number at renewal."""
+    street = field_text(raw, mapping, "Street_Description").map(_fix_norm)
+    place = field_text(raw, mapping, "Postalcode_Original").map(lambda z: _fix_norm(us_zip5(z)) if z else "")
+    place = place.where(place != "", field_text(raw, mapping, "City_Description").map(_fix_norm))
+    loc = (street + " / " + place).where(street != "", "")
+    pol = field_text(raw, mapping, "ACCNTNUM").map(lambda x: _fix_norm(x.replace('"', "").replace("'", "")))
+    return loc, pol
+
+
+def fix_entries_from_edits(raw: pd.DataFrame, mapping: dict, edits: dict, account: str) -> list:
+    """Corrections made this session -> fixes to remember. raw / mapping are the SOV as uploaded (before any correction).
+    The same change on rows of two or more policies is remembered for that text anywhere in the account; otherwise for the location
+    (or, with no street, the policy). A blank filled in is never remembered account-wide: it would fill every blank."""
+    loc, pol = fix_row_keys(raw, mapping)
+    pos = {int(i): j for j, i in enumerate(raw["_id"])}
+    texts, groups = {}, {}
+    for rid, d in (edits or {}).items():
+        j = pos.get(int(rid))
+        if j is None:
+            continue
+        for fk, new in d.items():
+            src = _FIX_CODE_SRC.get(fk, fk)
+            if src not in FIELD_BY_KEY:
+                continue
+            if src not in texts:
+                texts[src] = field_text(raw, mapping, src)
+            orig = texts[src].iat[j]
+            if fk in _FIX_CODE_SRC and not orig:
+                continue                                         # a code with no description to recognise it by
+            groups.setdefault((fk, orig, str(new)), []).append((loc.iat[j], pol.iat[j]))
+    out = []
+    for (fk, orig, new), where in groups.items():
+        base = {"a": account, "a0": account, "f": fk, "o": orig, "v": new, "rows": len(where)}
+        pols = {p_ for _, p_ in where if p_}
+        if orig and len(pols) >= 2:
+            out.append({**base, "s": "value", "w": "", "loc0": where[0][0], "pol0": where[0][1]})
+            continue
+        seen = set()
+        for l_, p_ in where:
+            scope, w = ("location", l_) if l_ else (("policy", p_) if p_ else ("value", ""))
+            if scope == "value" and not orig:
+                continue
+            if (scope, w) in seen:
+                continue
+            seen.add((scope, w))
+            out.append({**base, "s": scope, "w": w, "loc0": l_, "pol0": p_, "rows": sum(1 for x in where if (x[0] if scope == "location" else x[1]) == w) or 1})
+    return out
+
+
+def apply_fix_memory(raw: pd.DataFrame, mapping: dict, fixes: list):
+    """Make the remembered fixes on a new SOV. Matching is on the SOV text as uploaded, so one fix never feeds another.
+    Order: every account, this account, policy, location - the more precise fix wins.
+    -> raw, mapping, log, code edits {row id: {BLDGCLASS / OCCTYPE: code}}, {row id: [fix keys]}"""
+    if not fixes or not len(raw):
+        return raw, mapping, [], {}, {}
+    raw, mapping = raw.copy(), dict(mapping)
+    loc, pol = fix_row_keys(raw, mapping)
+    texts = {}
+    log, code_edits, used = [], {}, {}
+    order = {"everywhere": 0, "value": 1, "policy": 2, "location": 3}
+    for e in sorted(fixes, key=lambda e: order.get(e.get("s"), 9)):
+        fk = e.get("f")
+        src = _FIX_CODE_SRC.get(fk, fk)
+        if src not in FIELD_BY_KEY:
+            continue
+        if src not in texts:
+            texts[src] = field_text(raw, mapping, src).map(_fix_norm)
+        m = texts[src] == _fix_norm(e.get("o"))
+        if e.get("s") == "location":
+            m &= loc == e.get("w")
+        elif e.get("s") == "policy":
+            m &= pol == e.get("w")
+        if not m.any():
+            continue
+        val = str(e.get("v", ""))
+        idx = np.flatnonzero(m.values)
+        if fk in _FIX_CODE_SRC:
+            for j in idx:
+                code_edits.setdefault(int(raw["_id"].iat[j]), {})[fk] = val
+        else:
+            cols = [c for c, k in mapping.items() if k == fk and c in raw.columns]
+            if not cols:
+                nc = f"[edit] {FIELD_BY_KEY[fk][1]}"
+                if nc not in raw.columns:
+                    raw[nc] = ""
+                mapping[nc] = fk
+                cols = [nc]
+            ci = raw.columns.get_loc(cols[0])
+            for j in idx:
+                raw.iat[j, ci] = val
+            if FIELD_BY_KEY[fk][4] in ("sum", "join", "list"):
+                for c in cols[1:]:
+                    cj = raw.columns.get_loc(c)
+                    for j in idx:
+                        raw.iat[j, cj] = ""
+        label = (EDIT_FIELDS.get(fk) or (FIELD_BY_KEY.get(fk, ("", fk))[1],))[0]
+        for j in idx:
+            rid = int(raw["_id"].iat[j])
+            used.setdefault(rid, []).append(e.get("key", fix_key(e)))
+            log.append({"Excel row": int(raw["_row"].iat[j]), "Field": label, "SOV value": e.get("o", ""), "New value": val,
+                        "Source": f"Remembered fix ({FIX_SCOPES.get(e.get('s'), e.get('s'))}, {e.get('by', '')} {str(e.get('on', ''))[:10]})"})
+    return raw, mapping, log, code_edits, used
 
 
 def apply_edits(raw: pd.DataFrame, mapping: dict, edits: dict | None, S: dict):
@@ -3066,7 +3420,16 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     if "_id" not in raw.columns:
         raw = raw.assign(_id=np.arange(len(raw)))
     raw_src, mapping_src = raw, mapping                      # the SOV exactly as received: the SOV figures never include your corrections or fill-down
+    fixes = lib.fixes_for(S.get("profile", "General")) if lib is not None and S.get("use_fixes", True) else []
+    raw, mapping, fix_log, fix_codes, fix_used = apply_fix_memory(raw, mapping, fixes)        # remembered fixes first: this session's corrections win
     raw, mapping, edit_log, code_edits = apply_edits(raw, mapping, edits, S)
+    for rid_, d_ in fix_codes.items():
+        code_edits[rid_] = {**d_, **code_edits.get(rid_, {})}
+    for r_ in edit_log:
+        r_.setdefault("Source", "Correction made in the app")
+    edit_log = fix_log + edit_log
+    used_keys = {k_ for v_ in fix_used.values() for k_ in v_}
+    fix_fields = {e_["f"] for e_ in fixes if e_.get("key") in used_keys}
     n_raw = len(raw)
     raw, rule_del, rule_res = apply_row_rules(raw, mapping, S.get("row_rules"))      # row rules: delete a row or change a value, before anything else
 
@@ -3732,6 +4095,9 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     add("Q42", ded_bad)
     add("Q43", ded_assumed, note=("For example: " + "; ".join(ex_notes)) if ex_notes else "")
     add("Q44", date_order["rows"], note=date_order["note"])
+    fix_rows = R["_id"].isin(list(fix_used))
+    add("Q45", fix_rows, flag=False, note=(f"{len(used_keys)} remembered fix(es) changed {len(fix_log)} value(s) on {int(fix_rows.sum())} row(s). Each is listed on the Corrections sheet; "
+                                          "manage them in Library > Fixes.") if fix_rows.any() else "")
     qc = pd.DataFrame(qc_rows)
     work["Issues"] = flags.str.strip().values
 
@@ -3776,9 +4142,10 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
     if fixed_vals:
         why(f"A fixed value of {float(S['fixed_value']):,.0f} per location was used instead of the SOV values (account: {S['profile']}).", "tiv")
     if edit_log:
-        edited = {fk for d in (edits or {}).values() for fk in d}
+        edited = {fk for d in (edits or {}).values() for fk in d} | fix_fields
         sc = (("premium",) if "Premium" in edited else ()) + (("tiv",) if edited & {"Building Value", "Content Value", "BI Value"} else ()) + (("accounts",) if "ACCNTNUM" in edited else ())
-        why(f"{len(edit_log)} manual correction(s) made in the app (see the Corrections sheet).", *sc)
+        n_fix_ = len(fix_log)
+        why(f"{len(edit_log)} correction(s) made in the app" + (f", {n_fix_} of them remembered fixes from earlier SOVs" if n_fix_ else "") + " (see the Corrections sheet).", *sc)
     if "ACCNTNUM" in (S.get("fill_down") or []):
         why("Blank policy numbers were filled from the row above.", "accounts")
     tot_mask = raw["_row"].isin(total_rows) & (raw["_row"].isin(removed["totals"]) | raw["_row"].isin(removed["user"]))
@@ -3827,13 +4194,14 @@ def build(raw: pd.DataFrame, mapping: dict, S: dict, project: dict, lib: Library
             gb["conf"] = gb["desc"].map(lambda x: cb.resolve(x)[2])
             gb["label"] = gb["code"].map(cb.label)
             gb["nd"] = gb["desc"].map(norm_desc)
+            gb["like"] = gb["nd"].map(lambda x: cb.similar_to.get(x, ""))          # for a 'Similar' match: the description it was matched to, and where that came from
             gb = gb.sort_values(["conf", "tiv"], ascending=[True, False]).reset_index(drop=True)
         else:
-            gb = pd.DataFrame(columns=["desc", "code", "src", "locs", "tiv", "conf", "label", "nd"])
+            gb = pd.DataFrame(columns=["desc", "code", "src", "locs", "tiv", "conf", "label", "nd", "like"])
         tables[kind] = gb
     tables["sec_unmapped"] = pd.DataFrame(sec_unmapped, columns=["modifier", "desc", "locs"]) if sec_unmapped else pd.DataFrame(columns=["modifier", "desc", "locs"])
 
-    return {"work": work, "loc": loc, "acc": acc_df, "pol": pol, "qc": qc, "issues": issues, "recon": recon, "control": control, "sec_used": {k: v for k, v in sec_used.items() if v}, "tables": tables, "edit_log": edit_log,
+    return {"fix_used": fix_used, "work": work, "loc": loc, "acc": acc_df, "pol": pol, "qc": qc, "issues": issues, "recon": recon, "control": control, "sec_used": {k: v for k, v in sec_used.items() if v}, "tables": tables, "edit_log": edit_log,
             "books": books, "covered": {k: int(v.sum()) for k, v in covered.items()}, "seconds": round(time.time() - t0, 2),
             "n_nonmod_rows": int(nonmod.sum()), "total_rows": total_rows, "settings": S, "default_codes": bool(S["use_default_codes"])}
 
@@ -4584,7 +4952,7 @@ def make_workbook(res: dict, project: dict, mapping: dict, raw_info: list, loc: 
     qc = res["qc"].copy()
     qc["Accepted"] = qc["ID"].map(lambda i: ("Yes - " + accepted[i]) if i in accepted else "")
     sheets.append(sheet_from_df("QC", qc))
-    sheets.append(sheet_from_df("Corrections", pd.DataFrame(res["edit_log"], columns=["Excel row", "Field", "SOV value", "New value"])))
+    sheets.append(sheet_from_df("Corrections", pd.DataFrame(res["edit_log"], columns=["Excel row", "Field", "SOV value", "New value", "Source"]).fillna("")))
     if snap:
         sheets.append(_mapping_sheet(snap))
     else:
@@ -4752,7 +5120,7 @@ def content_diff(old: dict, new: dict) -> list:
     return out
 
 
-SRC_LABELS = {"Profile": "Account rules", "Library": "Shared library", "Similar": "Similar to a known header", "Suggested": "Guessed from the header", "Replay": "Rules file", "": "Not mapped", None: "Not mapped"}
+SRC_LABELS = {"Profile": "Account rules", "Library": "Shared library", "Similar": "Similar to a known header", "Suggested": "Guessed from the header", "Replay": "Rules file", "": "Not mapped", None: "Not mapped", "Values": "Recognised from the values in the column"}
 _COMBINE_TEXT = {"first": "first non-blank value", "sum": "added to the other columns mapped here", "join": "joined with the other columns mapped here", "list": "tried in order"}
 
 
@@ -5656,7 +6024,8 @@ def _source_cols():
 def init_mapping():
     ss = st.session_state
     cols = _source_cols()
-    sug = suggest_mapping(cols, ss.lib, cur_profile())
+    samples = {c: [v for v in ss.raw[c].drop_duplicates().head(300).tolist() if v] for c in cols}
+    sug = suggest_mapping(cols, ss.lib, cur_profile(), samples)
     ss.mapping = {c: sug[c][0] for c in cols}
     ss.map_src = {c: sug[c][1] for c in cols}
     ss.map_samples = {c: " | ".join([v for v in ss.raw[c].drop_duplicates().head(40).tolist() if v][:3])[:70] for c in cols}
@@ -6451,9 +6820,9 @@ def code_section(kind, title, res):
             opts = cb.options()
             extras = sorted({_opt(c, cb) for c in view["code"]} - set(opts))
             df = pd.DataFrame({"Description": view["desc"], "Code": [_opt(c, cb) for c in view["code"]], "Matched by": view["src"], "Match %": view["conf"],
-                               "Locations": view["locs"], "TIV": [money(v) for v in view["tiv"]]})
+                               "Like": view["like"] if "like" in view.columns else "", "Locations": view["locs"], "TIV": [money(v) for v in view["tiv"]]})
             ed = st.data_editor(df, key=f"ed_{kind}_{int(only)}_{ss.edit_rev}", hide_index=True, **STRETCH, height=min(480, 40 + 35 * len(df)),
-                                disabled=["Description", "Matched by", "Match %", "Locations", "TIV"],
+                                disabled=["Description", "Matched by", "Match %", "Like", "Locations", "TIV"],
                                 column_config={"Code": st.column_config.SelectboxColumn("Code", options=opts + extras, required=True, width="large"),
                                                "Match %": st.column_config.NumberColumn(format="%d", width="small"), "Locations": st.column_config.NumberColumn(format="%d", width="small")})
             changed = 0
@@ -6464,7 +6833,20 @@ def code_section(kind, title, res):
             if changed:
                 ss.edit_rev += 1
                 st.rerun()
-        st.markdown('<p class="note">A code you choose is used at once and saved to ' + (f'<b>{ss.S["profile"]}</b>' if real_account() else 'this session (name the account above to keep it)') +
+            sugg = view[(view["code"].astype(str) != str(cb.unknown)) & (view["conf"] < 100)]
+            if len(sugg):
+                c1_, c2_ = st.columns([2, 3])
+                min_pct = c2_.slider("Confirm matches of at least (%)", 50, 99, 80, key=f"cfmin_{kind}")
+                take = sugg[sugg["conf"] >= min_pct]
+                if c1_.button(f"Confirm {len(take)} suggested code(s)", key=f"cfall_{kind}_{ss.edit_rev}", disabled=not len(take),
+                              help="Saves each suggested code as your choice. The app then knows these descriptions exactly, and uses them to match similar wording on every account."):
+                    for nd_, code_ in zip(take["nd"], take["code"]):
+                        ss.ov[kind][nd_] = str(code_)
+                    ss.edit_rev += 1
+                    flash(f"Confirmed {len(take)} {title.lower()} code(s).")
+                    st.rerun()
+        st.markdown('<p class="note">"Similar" means the wording is close to a description a person has already coded (Like shows which, and from where); '
+                    'the keyword rules and the RMS code list come after that. A code you choose or confirm is used at once and saved to ' + (f'<b>{ss.S["profile"]}</b>' if real_account() else 'this session (name the account above to keep it)') +
                     '. Every description and the code it got are recorded in the Rules file that comes with the output.</p>', unsafe_allow_html=True)
 
 
@@ -6917,6 +7299,18 @@ def corrections_panel(res):
             ss.edits = {}
             ss.S["fill_down"] = []
             ss.edit_rev += 1
+            st.rerun()
+        if c3.button("Remember these corrections for next time", key="remember_fixes", type="primary",
+                     help="Saves them to the account's fixes, so they are made again on the next SOV of this account (the renewal, the next bordereau): "
+                          "for the same address, the same policy, or - when you made the same change on several policies - the same text anywhere in the account. "
+                          "Review or remove them in Library > Fixes."):
+            if not real_account():
+                flash("Pick or name the account on Upload first, so the fixes are kept with it.", "warn")
+            else:
+                ents = fix_entries_from_edits(ss.raw, ss.mapping, ss.edits, ss.S["profile"])
+                n_ = ss.lib.remember_fixes(ents) if ents else 0
+                flash(f"Remembered {n_} fix(es) for {ss.S['profile']}. They will be made again on its next SOV - see Library > Fixes." if n_ else
+                      "Nothing to remember: these corrections have no SOV text, address or policy to recognise the row by.", "ok" if n_ else "warn")
             st.rerun()
 
 
@@ -7579,6 +7973,64 @@ Your SOV, corrections and accepted warnings are only in this browser session; th
 
 
 # ---- Library ----------------------------------------------------------------------------------------------------------
+def fixes_tab(lib):
+    """Library > Fixes: every remembered correction, by account. Change where it applies or what it sets, or delete it."""
+    fx = lib.d.get("fixes") or {}
+    if not fx:
+        st.markdown('<p class="note">No fixes yet. On Check & fix, open <b>Corrections made</b> and press <b>Remember these corrections for next time</b>: '
+                    'they are then made again on the next SOV of the account.</p>', unsafe_allow_html=True)
+        return
+    accts = sorted({e.get("a", "") for e in fx.values()}, key=lambda a: (a == "*", a))
+    c1, c2 = st.columns([1, 2])
+    pick = c1.selectbox("Account", ["All accounts"] + accts, format_func=lambda a: "Every account (shared fixes)" if a == "*" else a, key="fx_acct")
+    q = c2.text_input("Search", key="fx_q")
+    scope_lab = {k: v for k, v in FIX_SCOPES.items()}
+    lab_scope = {v: k for k, v in scope_lab.items()}
+    keys, rows = [], []
+    for k, e in sorted(fx.items(), key=lambda kv: (kv[1].get("a", ""), kv[1].get("f", ""), str(kv[1].get("o", "")))):
+        if pick != "All accounts" and e.get("a") != pick:
+            continue
+        fld = (EDIT_FIELDS.get(e.get("f")) or (FIELD_BY_KEY.get(e.get("f"), ("", e.get("f")))[1],))[0]
+        r = {"Delete": False, "Account": "Every account" if e.get("a") == "*" else e.get("a", ""), "Field": fld,
+             "SOV text": e.get("o", "") or "(blank)", "Fixed to": str(e.get("v", "")), "Applies to": scope_lab.get(e.get("s"), e.get("s")),
+             "Where": e.get("w", ""), "Rows": e.get("rows", ""), "By": e.get("by", ""), "On": str(e.get("on", ""))[:16]}
+        if q and not any(q.lower() in str(v).lower() for v in r.values()):
+            continue
+        keys.append(k)
+        rows.append(r)
+    if not rows:
+        st.markdown('<p class="note">No fixes match.</p>', unsafe_allow_html=True)
+        return
+    df = pd.DataFrame(rows)
+    st.markdown('<p class="note">Each fix is made on every new SOV of its account where the SOV text matches - for the same address, policy, or anywhere. '
+                'A correction made in the session always wins. Change <b>Fixed to</b> or <b>Applies to</b>, or tick <b>Delete</b>, then save.</p>', unsafe_allow_html=True)
+    ed = st.data_editor(df, key=f"fx_ed_{lib.rev}", hide_index=True, **STRETCH, height=min(520, 40 + 35 * len(df)),
+                        disabled=[c for c in df.columns if c not in ("Delete", "Fixed to", "Applies to")],
+                        column_config={"Applies to": st.column_config.SelectboxColumn("Applies to", options=list(scope_lab.values()), required=True, width="large"),
+                                       "Delete": st.column_config.CheckboxColumn("Delete", width="small")})
+    b1, b2, _ = st.columns([1.2, 1.2, 3])
+    if b1.button("Save changes", key="fx_save", type="primary"):
+        dele, changed, refused = [], 0, 0
+        for j, k in enumerate(keys):
+            if bool(ed["Delete"].iat[j]):
+                dele.append(k)
+                continue
+            new_scope = lab_scope.get(ed["Applies to"].iat[j])
+            new_val = str(ed["Fixed to"].iat[j])
+            sc_ = new_scope if new_scope != fx[k].get("s") else None
+            vl_ = new_val if new_val != str(fx[k].get("v", "")) else None
+            if sc_ or vl_ is not None:
+                if lib.change_fix(k, scope=sc_, value=vl_):
+                    changed += 1
+                else:
+                    refused += 1
+        n_del = lib.delete_fixes(dele) if dele else 0
+        flash(f"Saved: {changed} changed, {n_del} deleted." + (f" {refused} could not take that scope (no address or policy was recorded for them)." if refused else ""),
+              "warn" if refused else "ok")
+        st.rerun()
+    b2.download_button("Download fixes (CSV)", csv_bytes(df.drop(columns=["Delete"])), "fixes.csv", "text/csv")
+
+
 def page_library():
     ss = st.session_state
     lib = ss.lib
@@ -7609,7 +8061,7 @@ def page_library():
             ok = lib.restore(rb.getvalue())
             flash("Library restored." if ok else "That file is not a library backup.", "ok" if ok else "warn")
             st.rerun()
-    tabs = st.tabs(["History", "Column mappings", "Construction", "Occupancy", "Roof and other"])
+    tabs = st.tabs(["History", "Column mappings", "Construction", "Occupancy", "Roof and other", f"Fixes ({len(lib.d.get('fixes') or {}):,})"])
     with tabs[0]:
         h = lib.history()
         if not h:
@@ -7636,10 +8088,12 @@ def page_library():
         q = st.text_input("Search", key="q_sec")
         d = pd.DataFrame([{"Field": e["m"], "Description": e["d"], "Code": e["c"], "By": e["by"], "On": e["on"]} for e in lib.d["sec"].values()], columns=["Field", "Description", "Code", "By", "On"])
         show_df(d[d["Description"].str.contains(q, case=False, na=False)] if q else d)
+    with tabs[5]:
+        fixes_tab(lib)
     with st.expander("Reset"):
-        st.markdown('<p class="note">This resets the shared library (mappings and codes) to the Repository seed. Your accounts are kept.</p>', unsafe_allow_html=True)
+        st.markdown('<p class="note">This resets the shared library (mappings and codes) to the Repository seed. Your accounts and remembered fixes are kept.</p>', unsafe_allow_html=True)
         if st.checkbox("I want to reset the library back to the repository seed") and st.button("Reset library"):
-            keep = {"profiles": lib.d["profiles"], "history": lib.d["history"], "prefs": lib.d["prefs"]}
+            keep = {"profiles": lib.d["profiles"], "history": lib.d["history"], "prefs": lib.d["prefs"], "fixes": lib.d.get("fixes") or {}}
             lib.d = lib._fresh()
             lib.d.update(keep)
             lib.save(merge=False)

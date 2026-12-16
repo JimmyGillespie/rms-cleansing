@@ -1,6 +1,13 @@
 # Changelog
 
-Current version: **2.10.0** (2026-12-16)
+Current version: **2.11.0** (2026-12-16)
+
+## 2.11.0 - 2026-12-16
+
+- Smart matching for construction and occupancy. A description is now compared with everything a person has already coded - this account's choices, the shared library and other accounts' choices - by its words and pieces of words, so typos, word order, abbreviations and extra words ('Wood frm', 'Masonry, joisted - 2 storey') no longer stop a match. Rare words count for more than common ones. A close match ('Similar', 72% or more, with a clear lead over any other code) is used before the keyword rules; a looser one (62%+) only where no rule applies. Every Similar match is shown for review with the description it was matched to ('Like'), and 'Confirm N suggested codes' saves them in one click. On a test of 675 reworded descriptions the right code went from 52% to 94%.
+- Repository of fixes. On Check & fix, 'Remember these corrections for next time' saves the corrections to the account. They are made again on the account's next SOV: for the same address (street and ZIP or city, so a new policy number at renewal does not matter), the same policy, or - when you made the same change on several policies - the same text anywhere in the account. Construction / occupancy codes and coordinates typed for a location are remembered too. A correction made in the session always wins. New check Q45 (info) and the Corrections sheet say which fixes were used, when and by whom they were saved. Library > Fixes lists them: change what a fix sets or where it applies (up to every account), or delete it.
+- Columns recognised from their values. When a header is new to the app, the column is matched by what it holds - ZIP codes, states, countries, currencies, years, dates, latitude / longitude (told apart as a pair) and construction or occupancy wording - and marked 'Recognised from the values' so you check it. Known headers are mapped exactly as before.
+- The library, fixes and history now record the person signed in to Posit Connect, not the server's account.
 
 ## 2.10.0 - 2026-12-16
 
