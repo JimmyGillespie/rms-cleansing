@@ -38,29 +38,41 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-try:                                           # the AmTrust EDW engine lives next to this file; the SOV pages work without it
-    import edw_transform as edw_mod
+try:                                           # the AmTrust EDW engine and dashboard live next to this file; the SOV pages work without them
+    import edw_transform_v3_1_0 as edw_mod
     EDW_IMPORT_ERROR = ""
 except Exception as _edw_err:                  # pragma: no cover
     edw_mod, EDW_IMPORT_ERROR = None, f"{type(_edw_err).__name__}: {_edw_err}"
+try:
+    import edw_dashboard_v3_1_0 as dash_mod
+    DASH_IMPORT_ERROR = ""
+except Exception as _dash_err:                 # pragma: no cover
+    dash_mod, DASH_IMPORT_ERROR = None, f"{type(_dash_err).__name__}: {_dash_err}"
 
 # ----------------------------------------------------------------------------------------------------------------------
 # Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
 # The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
 # ----------------------------------------------------------------------------------------------------------------------
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 APP_DATE = "2026-12-18"
 CHANGELOG = [
+    ("3.1.0", "2026-12-18", [
+        "AmTrust EDW > Dashboard: the loaded EDW rollup as an exposure dashboard, with no lookups needed. A map of every located location (3D equal-area hexagons, a heat map, or one point per location coloured by profit centre, product, new / renewal ...), "
+        "then the profile of the buildings (year built, stories, floor area, roof age, location size, construction, occupancy, deductible), the mix of the book (profit centre x product, term, company, state, region), "
+        "perils and terms, the written and renewal pipeline, concentrations (largest policies, locations, ZIPs, cities, counties) and an Explorer that pivots any field by any other.",
+        "Filters across the whole dashboard: profit centre, product, new or renewal, region, state, company, line, construction, year built, stories, location size, cover, policy dates, text. Every chart can be split by profit centre, product, new / renewal or region. "
+        "New or renewal is read from the policy number (the last two digits are the term: 00 is new, 01 and above are renewals) - the rollup has no flag of its own.",
+        "The Data view downloads the filtered rows (the EDW file's own columns) as CSV and every dashboard table as one Excel workbook.",
+        "AmTrust EDW > Review & fix now lets you act on every problem: skip a check (mark it as looked at), give / skip an occupancy code or delete its locations, delete rows one by one, by check, "
+        "'keep the first / the largest of each duplicate', or by rule (a policy, a state, a product, rows with no value ...), with the option to take the whole policy. Deleted rows can be restored and are listed in the reconciliation workbook with the TIV left out.",
+        "The six EDW steps are a step selector (not tabs), so only the step you are on is worked out - the map is not rebuilt every time something is clicked elsewhere.",
+        "New file next to app.py: edw_dashboard.py (the dashboard maths). The app still starts without it; the dashboard says what to do.",
+    ]),
     ("3.0.0", "2026-12-18", [
-        "New page: AmTrust EDW. The quarterly EDW rollup goes in and RMS LOC and ACC files come out - the whole of EDW_Data_Cleansing.py (earthquake, windstorm, tornado, flood, fire, terrorism, the lookups, the _SS storm-surge and _FF fire-following copies and DESIGNCODE) as a new engine, edw_transform.py, "
-        "which sits next to app.py. The SOV pages, accounts and rules are untouched.",
-        "Checked against the script: on the July 2026 rollup (141,673 locations, 77,871 policies) the LOC (287,901 rows) and the ACC (340,538 rows) are byte-for-byte identical to what EDW_Data_Cleansing.py writes. YEARBUILT is a date (01/01/yyyy), as in the script - not a four-digit year.",
-        "Lookups: loc_file_lookups.xlsx and acc_file_lookups.xlsx are loaded once on the Lookups tab and kept in the store (the network drive is not visible from Posit Connect). A key that is repeated with different answers stops the run - it would multiply exposure rows.",
-        "Unmapped occupancies are no longer an error half way through: they are listed with their locations and TIV, get a suggested code, and you save a code for each; the lookup picks them up and the run repeats. The merged loc_file_lookups.xlsx can be downloaded to keep Excel as the master.",
-        "Checks on the EDW itself (policy number, dates, duplicate account + location numbers, unmapped construction / product type / company, Y/N flags, % deductibles, year built, coordinates, zero TIV, negative premium, stories and floor area caps, split policy lines) with the EDW rows behind each one.",
-        "Reconciliation worked out from the EDW file independently of the transformation: locations, policies, TIV by peril, policy lines by peril, the SS and FF copies, premium (repeated on each peril line, as in the script) and integrity. Written to an Excel workbook with the checks.",
-        "The edw_quarterly_checks.py report is built in (the QA workbook button) - no extra package needed.",
-        "Fixes in the engine, none of which changes a clean file: bad dates, blank names and the like are reported instead of crashing; the stories and floor-area caps use a proper .loc (the chained form stops working in pandas 3); the ACC grouping keeps policies whose name, line of business or company is blank.",
+        "New page: AmTrust EDW. The quarterly EDW rollup goes in and RMS LOC and ACC files come out - the whole of EDW_Data_Cleansing.py (earthquake, windstorm, tornado, flood, fire, terrorism, the lookups, the _SS storm-surge and _FF fire-following copies and DESIGNCODE) as an engine, edw_transform.py, "
+        "which sits next to app.py. On the July 2026 rollup the LOC (287,901 rows) and the ACC (340,538 rows) are byte-for-byte identical to what the script writes. YEARBUILT is a date (01/01/yyyy), as in the script - not a four-digit year.",
+        "Lookups: loc_file_lookups.xlsx and acc_file_lookups.xlsx are loaded once and kept in the store. A key repeated with different answers stops the run. Occupancies with no code are listed with their locations and TIV and get a suggested code; the merged workbook can be downloaded to keep Excel as the master.",
+        "Checks on the EDW itself, a reconciliation worked out from the EDW file independently of the transformation (TIV by peril, policy lines by peril, SS and FF copies, premium, integrity), and the edw_quarterly_checks.py report built in.",
     ]),
     ("2.9.0", "2026-12-03", [
         "Fix all at once. Every issue on Check & fix has 'Fix all N affected rows at once': set a value, clear it, trim it, keep the first N characters or cut a ZIP to 5 digits - on EVERY affected row, not only the first 300 shown in the table. "
@@ -6389,7 +6401,7 @@ def _style_status(df):
         return {"FAIL": "background-color:#FBECEA;color:#7A1F16;font-weight:600", "WARN": "background-color:#FFF4DD;color:#7A5200",
                 "PASS": "color:#1E8E5A", "INFO": "color:#5A6B85", "ACCEPTED": "color:#5A6B85", "OFF": "color:#8793A6",
                 "OK": "background-color:#EAF6F0;color:#14532D", "Explained": "background-color:#FFF4DD;color:#7A5200", "CHECK": "background-color:#FFF4DD;color:#7A5200;font-weight:600",
-                "MISMATCH": "background-color:#FBECEA;color:#7A1F16;font-weight:600"}.get(v, "")
+                "MISMATCH": "background-color:#FBECEA;color:#7A1F16;font-weight:600", "SKIPPED": "color:#8793A6;font-style:italic"}.get(v, "")
     try:
         return df.style.map(colour, subset=["Status"])
     except AttributeError:
@@ -7379,18 +7391,19 @@ Your SOV, corrections and accepted warnings are only in this browser session; th
 
     with tabs[8]:
         st.markdown("""
-**AmTrust EDW** turns the quarterly EDW rollup (the *CPP Rollup* CSV) into the RMS LOC and ACC files. It is the EDW_Data_Cleansing.py script, kept rule for rule, with the lookups held in the app and the result reconciled back to the EDW. It is separate from the SOV flow.
-1. **Lookups (once).** Load `loc_file_lookups.xlsx` and `acc_file_lookups.xlsx`. They are kept in the store and used for every run until you replace them.
-2. **Load & transform.** Drop in the rollup CSV, check the quarter used in the file names, press *Transform* (about 30 seconds).
-3. **Review & fix.** Any occupancy description with no code is listed with its locations and TIV and a suggested code. Give each a code and save: it is added to the lookup and the run repeats. The checks below show the EDW rows behind every issue.
-4. **Reconcile.** Locations, policies, TIV by peril, policy lines by peril, the storm-surge (_SS) and fire-following (_FF) copies, premium and integrity, each worked out from the EDW file itself.
-5. **Export.** *Prepare the RMS files*, then download the LOC, the ACC, the ZIP package, the reconciliation workbook and (on request) the quarterly QA workbook.
-**What the files contain.** Tab-delimited `LOC_EDW_<quarter>.txt` and `ACC_EDW_<quarter>.txt`, named as the script names them. **YEARBUILT is a date (01/01/yyyy)**, not a four-digit year; where the EDW has no usable year it is left blank, as the script does (or write 31/12/9999 if you prefer). Dates are yyyy-mm-dd as the script writes them, or dd/mm/yyyy or mm/dd/yyyy if you choose.
-**Why might the export be blocked?** An occupancy description with no code. Give it a code on Review. You can still export with those locations left blank by ticking the box on Export.
-**What should I look at first?** Check E04 (the same account and location number twice - RMS rejects it) and the policy-line differences on Reconcile (a policy split into two lines because its locations differ in name, dates, office, line of business, company or profit centre).
-**Premium.** Each peril line of a policy carries the whole policy premium, as in the script. Add up the ACC and you get several times the EDW premium (about 3.5 times on the July 2026 rollup); the Reconcile tab shows both figures.
-**Lookups on the network drive.** Posit Connect cannot see the drive. After you add occupancy codes in the app, download the merged `loc_file_lookups.xlsx` on the Lookups tab and put it back on the drive so Excel stays the master.
-**Does it change the numbers?** No. On the July 2026 rollup the LOC and ACC are byte-for-byte identical to the script's own output.
+**AmTrust EDW** turns the quarterly EDW rollup (the *CPP Rollup* CSV) into the RMS LOC and ACC files, and shows the same file as an exposure dashboard. It is separate from the SOV flow. Six steps, in this order or any order:
+1. **Load & transform.** Drop in the rollup CSV, check the quarter used in the file names, press *Transform* (about 30 seconds). Lookups must be loaded first (step 3, once).
+2. **Dashboard.** Needs no lookups. Pick a *view*: **Map** (3D hexagons, heat map, or every location as a point), **Exposure profile** (year built, stories, floor area, roof age, location size, construction, occupancy, deductible), **Portfolio mix** (profit centre x product, term, company, state, region), **Perils & terms**, **Pipeline** (written and renewal months), **Concentrations** (largest policies, locations, ZIPs), **Explorer** (any field by any other) and **Data** (download the filtered rows and every table). Filters at the top apply to every view; charts can be split by profit centre, product, new / renewal or region.
+3. **Lookups.** Load `loc_file_lookups.xlsx` and `acc_file_lookups.xlsx` once. They are kept in the store and used until you replace them.
+4. **Review & fix.** For every problem you can: **skip** the check (mark it as looked at, rows stay in the files); for an occupancy with no code **give a code**, **skip** (codes left blank) or **delete its locations**; **delete rows** - ticked ones, all rows of a check, the duplicates except the first or the largest, or by rule (a policy, a state, a product, rows with no value); and **restore** anything deleted. Tick *also delete the other locations of the same policy* to take whole policies. Deleting changes only the run - never your EDW file - and the reconciliation lists the rows and the TIV left out.
+5. **Reconcile.** Locations, policies, TIV by peril, policy lines by peril, the storm-surge (_SS) and fire-following (_FF) copies, premium and integrity, each worked out from the EDW rows themselves.
+6. **Export.** *Prepare the RMS files*, then download the LOC, the ACC, the ZIP package, the reconciliation workbook and (on request) the quarterly QA workbook.
+**New or renewal.** The rollup has no flag. The last two digits of the policy number are the term: 00 is new business, 01 and above are renewals (51,723 of the 141,673 July 2026 locations end in 00). Check this matches how you define new business.
+**What the files contain.** Tab-delimited `LOC_EDW_<quarter>.txt` and `ACC_EDW_<quarter>.txt`. **YEARBUILT is a date (01/01/yyyy)**, not a four-digit year; where the EDW has no usable year it is left blank, as the script does (or 31/12/9999 if you prefer). Dates are yyyy-mm-dd as the script writes them, or dd/mm/yyyy or mm/dd/yyyy.
+**Why might the export be blocked?** An occupancy description with no code that you have neither given a code, skipped nor deleted. You can still export with those left blank by ticking the box on Export.
+**Premium.** Each peril line of a policy carries the whole policy premium, as in the script. Added up across the ACC it is several times the EDW premium (about 3.5 times on the July 2026 rollup); Reconcile shows both figures.
+**The map is blank.** The map tiles come from a public tile service. If your network blocks it, choose *None* as the basemap - the hexagons, heat and points still draw.
+**Lookups on the network drive.** Posit Connect cannot see the drive. After you add occupancy codes in the app, download the merged `loc_file_lookups.xlsx` on the Lookups step and put it back on the drive so Excel stays the master.
 """)
 
 
@@ -7463,12 +7476,16 @@ def page_library():
             st.rerun()
 
 
-# ---- AmTrust EDW rollup -> RMS LOC and ACC -------------------------------------------------------------------------------
-#   The engine is edw_transform.py (the EDW_Data_Cleansing.py script, kept rule for rule and checked against it byte for byte).
-#   This page: Load -> Lookups -> Review & fix -> Reconcile -> Export.   Lookup workbooks live in STORE_DIR/edw_lookups, so they survive restarts.
+# ---- AmTrust EDW rollup -> RMS LOC and ACC, and the exposure dashboard ---------------------------------------------------------
+#   Engines: edw_transform.py (the EDW_Data_Cleansing.py rules, checked against the script byte for byte) and edw_dashboard.py (the dashboard maths).
+#   Steps: Load & transform -> Dashboard -> Lookups -> Review & fix -> Reconcile -> Export.
+#   Review & fix can skip a check, give / skip an occupancy code, or delete rows (one by one, by check, by rule); deleted rows are left out of the files AND the reconciliation says so.
 EDW_LOC_LK, EDW_ACC_LK = "loc_file_lookups.xlsx", "acc_file_lookups.xlsx"
+_fragment = getattr(st, "fragment", None) or (lambda f: f)
+OCC_ACTIONS = ["Give a code", "Skip - leave blank", "Delete these locations"]
 
 
+# ---- stored lookups ---------------------------------------------------------------------------------------------------
 def _edw_dir() -> Path:
     p = st.session_state.lib.dir / "edw_lookups"
     p.mkdir(parents=True, exist_ok=True)
@@ -7511,6 +7528,7 @@ def _edw_lookups():
     return lk, None
 
 
+# ---- the file, the deleted rows, the run ----------------------------------------------------------------------------------
 def _edw_quarter_from_name(name: str) -> str:
     """20261001 AmTrust Property ... -> '2026 09' (the quarter that ended the day before the rollup date, as the script's rollup_quarter)."""
     m = re.match(r"\s*(\d{4})(\d{2})(\d{2})", name or "")
@@ -7535,7 +7553,10 @@ def _edw_load_file(up):
         flash(f"Could not read that file as a CSV: {e}", "warn")
         return
     miss = [c for c in edw_mod.REQUIRED_EDW_COLUMNS if c not in raw.columns]
-    ss.update(edw_raw=raw, edw_name=up.name, edw_sig=sig, edw_res=None, edw_res_key=None, edw_export={}, edw_missing=miss, edw_quarter=_edw_quarter_from_name(up.name))
+    ss.update(edw_raw=raw, edw_name=up.name, edw_sig=sig, edw_res=None, edw_res_key=None, edw_export={}, edw_missing=miss, edw_quarter=_edw_quarter_from_name(up.name),
+              edw_excl={}, edw_skip_occ=set(), edw_skip_chk=set(), edw_dash_cache=None)
+    for k in [k for k in ss.keys() if str(k).startswith("dsh_")]:
+        ss.pop(k, None)
     if miss:
         flash("That file is missing EDW column(s): " + ", ".join(miss) + ". Is it the CPP Rollup export?", "warn")
     else:
@@ -7543,9 +7564,37 @@ def _edw_load_file(up):
     st.rerun()
 
 
-def _edw_run_key(lk) -> str:
+def _edw_excl() -> dict:
     ss = st.session_state
-    return hashlib.md5(json.dumps([ss.get("edw_sig"), ss.get("edw_lk_cache", [None])[0]], default=str).encode()).hexdigest()
+    if not isinstance(ss.get("edw_excl"), dict):
+        ss["edw_excl"] = {}
+    return ss["edw_excl"]
+
+
+def _edw_raw_used() -> pd.DataFrame:
+    """The rows that go into the transformation: the file minus the rows deleted on Review & fix. The original index is kept (it is the file row number - 2)."""
+    raw, ex = st.session_state.edw_raw, _edw_excl()
+    return raw.drop(index=list(ex)) if ex else raw
+
+
+def _edw_delete_rows(idx, reason: str, whole_policy: bool = False) -> int:
+    """Delete rows (by raw index) from the run. With whole_policy every other location of the same policies goes too. Returns how many rows were newly deleted."""
+    raw, ex = st.session_state.edw_raw, _edw_excl()
+    idx = [int(i) for i in idx]
+    add = {i: reason for i in idx}
+    if whole_policy and idx:
+        pols = set(raw.loc[idx, "PolicyNumber"])
+        for i in raw.index[raw["PolicyNumber"].isin(pols)]:
+            add.setdefault(int(i), reason + " (same policy)")
+    n0 = len(ex)
+    for k, v in add.items():
+        ex.setdefault(k, v)
+    return len(ex) - n0
+
+
+def _edw_run_key() -> str:
+    ss = st.session_state
+    return hashlib.md5(json.dumps([ss.get("edw_sig"), ss.get("edw_lk_cache", [None])[0], sorted(_edw_excl())], default=str).encode()).hexdigest()
 
 
 def _edw_run():
@@ -7557,14 +7606,39 @@ def _edw_run():
         return
     bar = st.progress(0.0, text="Starting...")
     try:
-        res = edw_mod.transform_edw(ss.edw_raw, lk, {"quarter": ss.get("edw_quarter", "")}, progress=lambda m, f=None: bar.progress(min(float(f or 0), 1.0), text=m))
+        res = edw_mod.transform_edw(_edw_raw_used(), lk, {"quarter": ss.get("edw_quarter", "")}, progress=lambda m, f=None: bar.progress(min(float(f or 0), 1.0), text=m))
     except edw_mod.EdwError as e:
         bar.empty()
         flash(str(e), "warn")
         return
     bar.empty()
-    ss.edw_res, ss.edw_res_key, ss.edw_export = res, _edw_run_key(lk), {}
-    flash(f"Transformed {res['rows']:,} locations in {res['policies']:,} policies into {len(res['loc']):,} LOC and {len(res['acc']):,} ACC rows.")
+    ss.edw_res, ss.edw_res_key, ss.edw_export = res, _edw_run_key(), {}
+    ex = _edw_excl()
+    flash(f"Transformed {res['rows']:,} locations in {res['policies']:,} policies into {len(res['loc']):,} LOC and {len(res['acc']):,} ACC rows." + (f" {len(ex):,} row(s) left out." if ex else ""))
+
+
+def _edw_blocked(res) -> bool:
+    """Unmapped occupancies that have not been given a code and have not been skipped."""
+    sk = st.session_state.get("edw_skip_occ", set())
+    uo = res["unmapped_occ"]
+    return bool(len(uo)) and any(str(d) not in sk for d in uo.iloc[:, 0])
+
+
+def _edw_counts(res) -> dict:
+    """Checks that still need attention (skipped ones and skipped occupancies do not count)."""
+    ss = st.session_state
+    ck = res["checks"]
+    skip = set(ss.get("edw_skip_chk", set()))
+    if len(res["unmapped_occ"]) and not _edw_blocked(res):
+        skip.add("E05")
+    live = ck[~ck["ID"].isin(skip)]
+    return {"fails": int((live["Status"] == "FAIL").sum()), "warns": int((live["Status"] == "WARN").sum()), "skipped": int((ck["ID"].isin(skip) & (ck["Status"] != "PASS")).sum()),
+            "recon": int((res["recon"]["Status"] == "CHECK").sum()), "blocked": _edw_blocked(res)}
+
+
+def _edw_stale() -> bool:
+    ss = st.session_state
+    return ss.get("edw_res") is not None and ss.get("edw_res_key") != _edw_run_key()
 
 
 def _edw_fmt_recon(rec: pd.DataFrame) -> pd.DataFrame:
@@ -7578,7 +7652,7 @@ def _edw_suggest(desc: str, lk: dict):
     """A starting point for an unmapped occupancy: the ATC code the SOV engine would pick, and the AIR code the lookup already pairs with that ATC code."""
     try:
         code, src, conf = CodeBook("occ", st.session_state.lib, {}, "0").resolve(desc)
-        if conf < 75 or not str(code).isdigit():
+        if conf < 75 or not str(code).isdigit() or str(code) == "0":
             return None, None, conf
         occ = lk["loc_usertxt2"]
         same = occ.loc[occ["OCCTYPE"] == int(code), "AIROccupancyCode"].dropna()
@@ -7601,6 +7675,12 @@ def _edw_merged_lookup_bytes() -> bytes:
     return bio.getvalue()
 
 
+def _edw_tiv(raw: pd.DataFrame) -> pd.Series:
+    n = lambda c: pd.to_numeric(raw[c], errors="coerce").fillna(0)  # noqa: E731
+    return n("BuildingAndIBLimit") + n("ContentsAndIBLimit") + n("OtherCoverageLimit") + n("BusinessIncomeExposure")
+
+
+# ---- tab 1: load ------------------------------------------------------------------------------------------------------------
 def _edw_tab_load():
     ss = st.session_state
     lk, err = _edw_lookups()
@@ -7612,9 +7692,10 @@ def _edw_tab_load():
             _edw_load_file(up)
         raw = ss.get("edw_raw")
         if raw is not None and not ss.get("edw_missing"):
+            tiv = float(_edw_tiv(raw).sum())
             kpis([("Locations", f"{len(raw):,}", ss.edw_name[:34], ""), ("Policies", f"{raw['PolicyNumber'].nunique():,}", "unique policy numbers", ""),
-                  ("TIV", money(float((raw['BuildingAndIBLimit'] + raw['ContentsAndIBLimit'] + raw['OtherCoverageLimit'] + raw['BusinessIncomeExposure']).sum())), "before any peril rules", ""),
-                  ("Premium", money(float(raw['PropertyPremium'].sum())), "sum of the rows", "")])
+                  ("TIV", money(tiv), "before any peril rules", ""), ("Premium", money(float(raw['PropertyPremium'].sum())), "sum of the rows", "")])
+            st.markdown('<p class="note">Open the <b>Dashboard</b> step for the exposure picture of this file - it needs no lookups.</p>', unsafe_allow_html=True)
         if err:
             banner(err, "warn" if "Load the two" in err else "bad")
     with c2:
@@ -7626,31 +7707,33 @@ def _edw_tab_load():
         st.selectbox("Unknown year built", list(edw_mod.UNKNOWN_YEAR_CHOICES), key="edw_unkyear", format_func=lambda x: edw_mod.UNKNOWN_YEAR_CHOICES[x],
                      help="YEARBUILT is always a date (01/01/yyyy). Where the EDW has no usable year the script leaves it blank.")
     ready = ss.get("edw_raw") is not None and not ss.get("edw_missing") and lk is not None
-    stale = ss.get("edw_res") is not None and ss.get("edw_res_key") != _edw_run_key(lk)
+    stale = _edw_stale()
+    ex = _edw_excl()
     if stale:
-        banner("The EDW file or the lookups have changed since the last run. Run the transformation again.", "warn")
+        banner("The EDW file, the lookups or the deleted rows have changed since the last run. Run the transformation again.", "warn")
+    if ex:
+        st.markdown(f'<p class="note"><b>{len(ex):,} row(s) are deleted</b> on Review &amp; fix and will be left out of the files.</p>', unsafe_allow_html=True)
     if st.button("Transform to RMS LOC and ACC", type="primary", disabled=not ready, key="edw_go", **STRETCH):
         _edw_run()
         st.rerun()
     res = ss.get("edw_res")
     if res is not None:
-        fails = int((res["checks"]["Status"] == "FAIL").sum())
-        warns = int((res["checks"]["Status"] == "WARN").sum())
-        bad = int((res["recon"]["Status"] == "CHECK").sum())
+        k = _edw_counts(res)
         kpis([("LOC rows", f"{len(res['loc']):,}", f"{res['rows']:,} locations + SS / FF copies", ""), ("ACC rows", f"{len(res['acc']):,}", f"{res['policies']:,} policies", ""),
-              ("Must fix", f"{fails}", "critical checks failing", "bad" if fails else "good"),
-              ("Worth a look", f"{warns}", "warnings", "warn" if warns else "good"), ("Reconciliation", "Agrees" if not bad else f"{bad} to check", "EDW vs the RMS files", "good" if not bad else "warn")])
-        if res["blocked"]:
-            banner(f"<b>{len(res['unmapped_occ'])} occupancy description(s) have no code.</b> Give them a code on the Review tab - the export stays blocked until then.", "bad")
-        elif fails:
-            banner(f"<b>{fails} critical check(s) failing.</b> Look at them on the Review tab.", "bad")
+              ("Must fix", f"{k['fails']}", "critical checks failing", "bad" if k["fails"] else "good"), ("Worth a look", f"{k['warns']}", "warnings", "warn" if k["warns"] else "good"),
+              ("Reconciliation", "Agrees" if not k["recon"] else f"{k['recon']} to check", "EDW vs the RMS files", "good" if not k["recon"] else "warn")])
+        if k["blocked"]:
+            banner(f"<b>Occupancy descriptions have no code.</b> On Review &amp; fix give them a code, skip them or delete their locations - the export stays blocked until then.", "bad")
+        elif k["fails"]:
+            banner(f"<b>{k['fails']} critical check(s) failing.</b> Look at them on Review &amp; fix - fix, delete the rows, or skip the check once you have looked.", "bad")
         else:
-            banner("<b>Transformed.</b> No critical checks failing. Review the warnings and the reconciliation, then export.", "good")
+            banner("<b>Transformed.</b> No critical checks left to fix. Review the warnings and the reconciliation, then export.", "good")
         with st.expander("What the transformation did (rule for rule as EDW_Data_Cleansing.py, with these changes)"):
             st.markdown("\n".join(f"- {c}" for c in edw_mod.CHANGES))
-            st.markdown('<p class="note">YEARBUILT is a date (01/01/yyyy) as in the script, not a four-digit year. On the July 2026 rollup the LOC and ACC files are byte-for-byte identical to the script\'s own output.</p>', unsafe_allow_html=True)
+            st.markdown('<p class="note">YEARBUILT is a date (01/01/yyyy) as in the script, not a four-digit year. On the July 2026 rollup, with nothing deleted, the LOC and ACC files are byte-for-byte identical to the script\'s own output.</p>', unsafe_allow_html=True)
 
 
+# ---- tab 3: lookups ---------------------------------------------------------------------------------------------------------
 def _edw_tab_lookups():
     ss = st.session_state
     lib = ss.lib
@@ -7714,100 +7797,307 @@ def _edw_tab_lookups():
             b2.download_button("Download loc_file_lookups.xlsx with these added", _edw_merged_lookup_bytes(), "loc_file_lookups_merged.xlsx",
                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
     else:
-        st.markdown('<p class="note">None. When an EDW file has an occupancy that is not in the lookup, you give it a code on the Review tab and it appears here.</p>', unsafe_allow_html=True)
+        st.markdown('<p class="note">None. When an EDW file has an occupancy that is not in the lookup, you give it a code on Review &amp; fix and it appears here.</p>', unsafe_allow_html=True)
+
+
+# ---- tab 4: review & fix ----------------------------------------------------------------------------------------------------
+_RULE_OPS = ["equals", "is one of (comma separated)", "contains", "starts with", "is blank", "is 0", "is at most", "is at least"]
+_RULE_FIELDS = ["PolicyNumber", "InsuredName", "ProductType", "ProfitCenterDistribution", "CompanyName", "LOB", "ProgramName", "UwOfc", "RiskState", "RiskCity", "RiskZip",
+                "ConstructionDescription", "PropertyClassCodeDescription", "YearBuilt", "NumberOfStories", "BuildingArea", "PolicyEffDate", "PolicyExpDate", "PropertyPremium",
+                "Location TIV (the four values added)"]
+
+
+def _edw_rule_mask(raw: pd.DataFrame, field: str, op: str, val: str) -> pd.Series:
+    col = _edw_tiv(raw) if field.startswith("Location TIV") else raw[field]
+    if pd.api.types.is_float_dtype(col):
+        s = col.round().astype("Int64").astype(str).replace("<NA>", "").str.strip()      # 2018.0 reads as 2018
+    else:
+        s = col.astype(str).str.strip()
+    v = (val or "").strip()
+    if op == "is blank":
+        return col.isna() | s.isin(["", "nan", "NULL", "NA"])
+    if op == "is 0":
+        return pd.to_numeric(col, errors="coerce").eq(0)
+    if op in ("is at most", "is at least"):
+        try:
+            x = float(v.replace(",", ""))
+        except ValueError:
+            return pd.Series(False, index=raw.index)
+        n = pd.to_numeric(col, errors="coerce")
+        return n.le(x) if op == "is at most" else n.ge(x)
+    if not v:
+        return pd.Series(False, index=raw.index)
+    if op == "equals":
+        return s.str.lower().eq(v.lower())
+    if op == "is one of (comma separated)":
+        return s.str.lower().isin({x.strip().lower() for x in v.split(",") if x.strip()})
+    if op == "contains":
+        return s.str.contains(v, case=False, regex=False)
+    return s.str.lower().str.startswith(v.lower())
+
+
+def _edw_review_cols(raw):
+    return [c for c in ("PolicyNumber", "LocationNum", "BuildingNum", "InsuredName", "RiskAddress", "RiskCity", "RiskState", "RiskZip", "ProductType", "PropertyClassCodeDescription",
+                        "ConstructionDescription", "YearBuilt", "PolicyEffDate", "PolicyExpDate", "PropertyPremium") if c in raw.columns]
 
 
 def _edw_tab_review():
     ss = st.session_state
     res = ss.get("edw_res")
-    if res is None:
-        st.markdown('<p class="note">Run the transformation on the first tab.</p>', unsafe_allow_html=True)
+    raw = ss.get("edw_raw")
+    if res is None or raw is None:
+        st.markdown('<p class="note">Run the transformation in step 1.</p>', unsafe_allow_html=True)
+        _edw_deleted_panel()
         return
     lk, _ = _edw_lookups()
-    uo = res["unmapped_occ"]
-    if len(uo):
-        st.markdown(f"**{len(uo)} occupancy description(s) with no code** - the script stopped here and wrote a list to a spreadsheet. Give each a code and press Save: they are added to the lookup and the transformation runs again.")
-        rows = []
-        for _, r in uo.iterrows():
-            code, air, conf = _edw_suggest(r.iloc[0], lk) if lk else (None, None, 0)
-            rows.append({"Description": r.iloc[0], "Locations": int(r["Locations"]), "TIV": float(r["TIV"]), "Suggested": (f"ATC {code}  (match {conf}%)" if code else "no suggestion"),
-                         "OCCSCHEME": "ATC", "OCCTYPE": code, "AIROccupancyCode": air})
-        df = pd.DataFrame(rows)
-        with st.form("edw_occ_form"):
-            ed = st.data_editor(df, hide_index=True, key=f"edw_occ_ed_{ss.get('edw_res_key')}", **STRETCH, disabled=["Description", "Locations", "TIV", "Suggested"],
-                                column_config={"TIV": st.column_config.NumberColumn(format="%.0f"), "Description": st.column_config.TextColumn(width="large"),
-                                               "OCCSCHEME": st.column_config.SelectboxColumn("OCCSCHEME", options=edw_mod.OCC_SCHEMES, required=True),
-                                               "OCCTYPE": st.column_config.NumberColumn("OCCTYPE (ATC)", min_value=0, step=1, format="%d"),
-                                               "AIROccupancyCode": st.column_config.NumberColumn("AIR code", min_value=0, step=1, format="%d")})
-            go = st.form_submit_button("Save codes and run again", type="primary")
-        st.markdown('<p class="note">Suggestions come from the same keyword and code-list matching the SOV engine uses. They are a starting point - check each one. The AIR code is the one the lookup already pairs with that ATC code. Leave OCCTYPE empty to skip a row.</p>', unsafe_allow_html=True)
-        if go:
-            add = [{"PropertyClassCodeDescription": r["Description"], "OCCSCHEME": r["OCCSCHEME"] or "ATC", "OCCTYPE": int(r["OCCTYPE"]),
-                    "AIROccupancyCode": (None if pd.isna(r["AIROccupancyCode"]) else int(r["AIROccupancyCode"]))} for _, r in ed.iterrows() if pd.notna(r["OCCTYPE"])]
-            if not add:
-                flash("Nothing to save - fill in OCCTYPE for at least one row.", "warn")
-            else:
-                cur = {o["PropertyClassCodeDescription"]: o for o in _edw_overlay()}
-                for a in add:
-                    cur[a["PropertyClassCodeDescription"]] = a
-                _edw_save_overlay(list(cur.values()))
-                ss.pop("edw_lk_cache", None)
-                _edw_run()
+    ex = _edw_excl()
+    if _edw_stale():
+        banner("You have changed something since the last run (rows deleted or restored, lookups, file). The checks below are from the last run.", "warn")
+        if st.button("Run the transformation again now", type="primary", key="edw_rerun_top"):
+            _edw_run()
             st.rerun()
+    st.markdown('<p class="note">For each problem you can <b>fix it in the source</b>, <b>delete the rows</b> (they are left out of the LOC and ACC files and the reconciliation says how many), or <b>skip</b> it - '
+                'mark it as looked at and leave the rows as they are. Nothing is changed in your EDW file.</p>', unsafe_allow_html=True)
+
+    # ---- unmapped occupancy -------------------------------------------------------------------------------------------------
+    uo = res["unmapped_occ"]
+    skip_occ = ss.setdefault("edw_skip_occ", set())
+    pending = uo[~uo.iloc[:, 0].astype(str).isin(skip_occ)] if len(uo) else uo
+    if len(uo):
+        st.markdown(f"**{len(pending)} occupancy description(s) with no code**" + (f"  ·  {len(uo) - len(pending)} skipped" if len(uo) > len(pending) else ""))
+        if len(pending):
+            st.markdown("Choose what to do with each: **give a code** (added to the lookup), **skip** (the locations are exported with OCCSCHEME, OCCTYPE and AIROccupancyCode blank) or **delete these locations**.")
+            rows = []
+            for _, r in pending.iterrows():
+                code, air, conf = _edw_suggest(r.iloc[0], lk) if lk else (None, None, 0)
+                rows.append({"Action": OCC_ACTIONS[0] if code else OCC_ACTIONS[1], "Description": r.iloc[0], "Locations": int(r["Locations"]), "TIV": float(r["TIV"]),
+                             "Suggested": (f"ATC {code}  (match {conf}%)" if code else "no suggestion"), "OCCSCHEME": "ATC", "OCCTYPE": code, "AIROccupancyCode": air})
+            df = pd.DataFrame(rows)
+            with st.form("edw_occ_form"):
+                ed = st.data_editor(df, hide_index=True, key=f"edw_occ_ed_{ss.get('edw_res_key')}", **STRETCH, disabled=["Description", "Locations", "TIV", "Suggested"],
+                                    column_config={"Action": st.column_config.SelectboxColumn("Action", options=OCC_ACTIONS, required=True, width="medium"), "TIV": st.column_config.NumberColumn(format="%.0f"),
+                                                   "Description": st.column_config.TextColumn(width="large"),
+                                                   "OCCSCHEME": st.column_config.SelectboxColumn("OCCSCHEME", options=edw_mod.OCC_SCHEMES, required=True),
+                                                   "OCCTYPE": st.column_config.NumberColumn("OCCTYPE (ATC)", min_value=0, step=1, format="%d"),
+                                                   "AIROccupancyCode": st.column_config.NumberColumn("AIR code", min_value=0, step=1, format="%d")})
+                whole = st.checkbox("When deleting, also delete the other locations of the same policies", False, key="edw_occ_whole")
+                go = st.form_submit_button("Apply and run again", type="primary")
+            st.markdown('<p class="note">Suggestions use the same keyword and code-list matching as the SOV engine - a starting point, check each one. The AIR code is the one the lookup already pairs with that ATC code.</p>', unsafe_allow_html=True)
+            if go:
+                add, skipped, deleted, missing = [], [], 0, 0
+                for _, r in ed.iterrows():
+                    desc = r["Description"]
+                    if r["Action"] == OCC_ACTIONS[0]:
+                        if pd.notna(r["OCCTYPE"]):
+                            add.append({"PropertyClassCodeDescription": desc, "OCCSCHEME": r["OCCSCHEME"] or "ATC", "OCCTYPE": int(r["OCCTYPE"]),
+                                        "AIROccupancyCode": (None if pd.isna(r["AIROccupancyCode"]) else int(r["AIROccupancyCode"]))})
+                        else:
+                            missing += 1
+                    elif r["Action"] == OCC_ACTIONS[1]:
+                        skipped.append(desc)
+                    else:
+                        idx = raw.index[raw["PropertyClassCodeDescription"].astype(str) == str(desc)]
+                        deleted += _edw_delete_rows(idx, f"Unmapped occupancy: {str(desc)[:60]}", whole)
+                if add:
+                    cur = {o["PropertyClassCodeDescription"]: o for o in _edw_overlay()}
+                    for a in add:
+                        cur[a["PropertyClassCodeDescription"]] = a
+                    _edw_save_overlay(list(cur.values()))
+                    ss.pop("edw_lk_cache", None)
+                skip_occ.update(skipped)
+                if add or skipped or deleted:
+                    if add or deleted:
+                        _edw_run()
+                    flash(f"{len(add)} code(s) added, {len(skipped)} skipped, {deleted:,} row(s) deleted." + (f" {missing} row(s) had no OCCTYPE and were left as they were." if missing else ""))
+                else:
+                    flash("Nothing to apply - give an OCCTYPE, or choose Skip or Delete.", "warn")
+                st.rerun()
+        if skip_occ & set(uo.iloc[:, 0].astype(str)):
+            undo = st.multiselect("Skipped occupancies - bring back to the list", sorted(skip_occ & set(uo.iloc[:, 0].astype(str))), key="edw_occ_undo", placeholder="Choose any to bring back")
+            if undo and st.button("Bring them back", key="edw_occ_undo_go"):
+                skip_occ.difference_update(undo)
+                st.rerun()
+
     ucon = res["unmapped_con"]
     if len(ucon):
-        st.markdown(f"**{len(ucon)} construction description(s) with no code** - BLDGCLASS is blank for these. Add them to `loc_usertxt1` in the lookup workbook and load it again.")
-        show_df(ucon.assign(TIV=ucon["TIV"].map(lambda v: f"{v:,.0f}")))
-    ck = res["checks"]
+        st.markdown(f"**{len(ucon)} construction description(s) with no code** - BLDGCLASS is blank for these. Add them to `loc_usertxt1` in the lookup workbook and load it again, or delete the locations.")
+        t = ucon.assign(TIV=ucon["TIV"].map(lambda v: f"{v:,.0f}"))
+        show_df(t)
+        pick = st.multiselect("Delete the locations of these construction descriptions", ucon.iloc[:, 0].astype(str).tolist(), key="edw_con_del", placeholder="Choose any")
+        if pick and st.button(f"Delete the locations of {len(pick)} description(s)", key="edw_con_del_go"):
+            idx = raw.index[raw["ConstructionDescription"].astype(str).isin(pick)]
+            n_ = _edw_delete_rows(idx, "Unmapped construction: " + ", ".join(p[:30] for p in pick[:3]))
+            flash(f"{n_:,} row(s) deleted. Run the transformation again.")
+            st.rerun()
+
+    # ---- the checks ---------------------------------------------------------------------------------------------------------
+    ck = res["checks"].copy()
+    skip_chk = ss.setdefault("edw_skip_chk", set())
+    open_ids = [i for i in ck.loc[ck["Status"] != "PASS", "ID"]]
+    st.markdown("**Checks**")
     only = st.checkbox("Hide passing checks", True, key="edw_hide_pass")
-    t = ck if not only else ck[ck["Status"] != "PASS"]
+    show = ck.copy()
+    show.loc[show["ID"].isin(skip_chk), "Status"] = "SKIPPED"
+    t = show if not only else show[show["Status"] != "PASS"]
     show_df(_style_status(t[["ID", "Severity", "Check", "Status", "Rows", "EDW file rows (first 10)", "Note"]]))
-    ids = [i for i in ck.loc[ck["Rows"] > 0, "ID"] if i in res.get("masks", {})]
+    sel = st.multiselect("Skip these checks (mark as looked at - the rows stay in the files)", open_ids, default=[i for i in open_ids if i in skip_chk], key=f"edw_skip_ms_{ss.get('edw_res_key')}",
+                         format_func=lambda i: f"{i} - {ck.set_index('ID').loc[i, 'Check']}", placeholder="None skipped")
+    if set(sel) != (skip_chk & set(open_ids)):
+        ss.edw_skip_chk = (skip_chk - set(open_ids)) | set(sel)
+        st.rerun()
+
+    # ---- the rows behind a check --------------------------------------------------------------------------------------------
+    masks = res.get("masks", {})
+    ids = [i for i in ck.loc[ck["Rows"] > 0, "ID"] if i in masks]
     if ids:
-        pick = st.selectbox("Show the EDW rows behind a check", ids, format_func=lambda i: f"{i} - {ck.set_index('ID').loc[i, 'Check']}", key="edw_pick")
-        m = res["masks"][pick]
-        cols = [c for c in ("PolicyNumber", "LocationNum", "BuildingNum", "InsuredName", "RiskAddress", "RiskCity", "RiskState", "RiskZip", "PropertyClassCodeDescription", "ConstructionDescription",
-                            "YearBuilt", "PolicyEffDate", "PolicyExpDate", "PropertyPremium") if c in ss.edw_raw.columns]
-        view = ss.edw_raw.loc[m, cols].copy()
-        view.insert(0, "EDW file row", view.index + 2)
-        st.caption(f"{len(view):,} row(s)" + (" - first 1,000 shown" if len(view) > 1000 else ""))
-        show_df(view.head(1000))
-        st.download_button("Download these rows (CSV)", view.to_csv(index=False).encode("utf-8"), f"edw_{pick}_rows.csv", "text/csv", key="edw_pick_dl")
+        st.markdown("**Fix or delete the rows behind a check**")
+        pick = st.selectbox("Check", ids, format_func=lambda i: f"{i} - {ck.set_index('ID').loc[i, 'Check']}  ({int(ck.set_index('ID').loc[i, 'Rows']):,} rows)", key="edw_pick", label_visibility="collapsed")
+        m = masks[pick]
+        idxs = res["src_index"][m]
+        cols = _edw_review_cols(raw)
+        view = raw.loc[idxs, cols].copy()
+        view.insert(0, "EDW file row", idxs + 2)
+        view.insert(0, "Delete", False)
+        cap = 2000
+        shown = view.head(cap)
+        if len(view) > cap:
+            st.caption(f"{len(view):,} rows - the first {cap:,} are listed. 'Delete all' acts on every one of the {len(view):,}.")
+        ed = st.data_editor(shown, hide_index=True, key=f"edw_rows_{pick}_{ss.get('edw_res_key')}", **STRETCH, disabled=[c for c in shown.columns if c != "Delete"],
+                            column_config={"Delete": st.column_config.CheckboxColumn("Delete", default=False)})
+        whole = st.checkbox("Also delete the other locations of the same policy", False, key="edw_whole")
+        b1, b2, b3, b4 = st.columns(4)
+        ticked = ed.loc[ed["Delete"], "EDW file row"].astype(int) - 2 if len(ed) else []
+        if b1.button(f"Delete the {len(ticked)} ticked row(s)", disabled=(len(ticked) == 0), key="edw_del_ticked", **STRETCH):
+            n_ = _edw_delete_rows(ticked, f"{pick}: {ck.set_index('ID').loc[pick, 'Check']}", whole)
+            flash(f"{n_:,} row(s) deleted. Run the transformation again to see the effect.")
+            st.rerun()
+        if b2.button(f"Delete all {len(idxs):,} rows", key="edw_del_all", **STRETCH):
+            n_ = _edw_delete_rows(idxs, f"{pick}: {ck.set_index('ID').loc[pick, 'Check']}", whole)
+            flash(f"{n_:,} row(s) deleted. Run the transformation again to see the effect.")
+            st.rerun()
+        if pick == "E04":
+            kdf = pd.DataFrame({"idx": idxs, "key": res["keys"][m], "tiv": _edw_tiv(raw.loc[idxs]).to_numpy()})
+            if b3.button("Keep first, delete the rest", key="edw_dup_first", **STRETCH):
+                drop = kdf[kdf.duplicated("key", keep="first")]["idx"]
+                n_ = _edw_delete_rows(drop, "E04: duplicate account + location number (kept the first)", whole)
+                flash(f"{n_:,} duplicate row(s) deleted. Run the transformation again.")
+                st.rerun()
+            if b4.button("Keep largest TIV, delete the rest", key="edw_dup_big", **STRETCH):
+                drop = kdf.sort_values("tiv", ascending=False, kind="stable")
+                drop = drop[drop.duplicated("key", keep="first")]["idx"]
+                n_ = _edw_delete_rows(drop, "E04: duplicate account + location number (kept the largest TIV)", whole)
+                flash(f"{n_:,} duplicate row(s) deleted. Run the transformation again.")
+                st.rerun()
+        else:
+            label = "Un-skip this check" if pick in skip_chk else "Skip this check"
+            if b3.button(label, key="edw_skip_btn", **STRETCH):
+                (skip_chk.discard if pick in skip_chk else skip_chk.add)(pick)
+                st.rerun()
+        st.download_button("Download these rows (CSV)", raw.loc[idxs].assign(**{"EDW file row": idxs + 2}).to_csv(index=False).encode("utf-8"), f"edw_{pick}_rows.csv", "text/csv", key="edw_pick_dl")
+
+    # ---- delete by rule -----------------------------------------------------------------------------------------------------
+    with st.expander("Delete rows by rule (a policy, a state, a product, rows with no value ...)"):
+        r1, r2, r3 = st.columns([2, 2, 2])
+        field = r1.selectbox("Field", [f for f in _RULE_FIELDS if f.startswith("Location TIV") or f in raw.columns], key="edw_rule_field")
+        op = r2.selectbox("Is", _RULE_OPS, key="edw_rule_op")
+        val = r3.text_input("Value", key="edw_rule_val", disabled=op in ("is blank", "is 0"), placeholder="for example WBP208376500, or NY, or 0")
+        whole = st.checkbox("Delete the whole policy (every location of the policies that match)", False, key="edw_rule_whole")
+        mk = _edw_rule_mask(raw, field, op, val)
+        mk &= ~raw.index.isin(list(ex))
+        hit = raw.index[mk]
+        if whole and len(hit):
+            hit = raw.index[raw["PolicyNumber"].isin(set(raw.loc[hit, "PolicyNumber"])) & ~raw.index.isin(list(ex))]
+        st.markdown(f"**{len(hit):,} row(s)** match" + (f" · TIV {money(float(_edw_tiv(raw.loc[hit]).sum()))} · {raw.loc[hit, 'PolicyNumber'].nunique():,} policies" if len(hit) else ""))
+        if len(hit):
+            show_df(raw.loc[hit[:200], _edw_review_cols(raw)].assign(**{"EDW file row": hit[:200] + 2}))
+            if st.button(f"Delete these {len(hit):,} rows", type="primary", key="edw_rule_go"):
+                n_ = _edw_delete_rows(hit, f"Rule: {field} {op} {val}".strip())
+                flash(f"{n_:,} row(s) deleted. Run the transformation again.")
+                st.rerun()
+
+    _edw_deleted_panel()
 
 
+def _edw_deleted_panel():
+    ss = st.session_state
+    ex = _edw_excl()
+    raw = ss.get("edw_raw")
+    if raw is None:
+        return
+    with st.expander(f"Deleted rows  ·  {len(ex):,}", expanded=bool(ex)):
+        if not ex:
+            st.markdown('<p class="note">Nothing deleted. Rows you delete are listed here and can be restored.</p>', unsafe_allow_html=True)
+            return
+        idx = pd.Index(sorted(ex))
+        d = raw.loc[idx, _edw_review_cols(raw)].copy()
+        d.insert(0, "Reason", [ex[i] for i in idx])
+        d.insert(0, "EDW file row", idx + 2)
+        d["TIV"] = _edw_tiv(raw.loc[idx]).to_numpy()
+        kpis([("Rows deleted", f"{len(ex):,}", f"{raw.loc[idx, 'PolicyNumber'].nunique():,} policies", ""), ("TIV left out", money(float(d["TIV"].sum())), "of the file's TIV", "")])
+        show_df(d.head(1000))
+        reasons = d["Reason"].value_counts()
+        pick = st.multiselect("Restore the rows deleted for these reasons", reasons.index.tolist(), format_func=lambda r: f"{r}  ({reasons[r]:,})", key="edw_restore_ms", placeholder="Choose any")
+        c1, c2, c3 = st.columns(3)
+        if c1.button("Restore the chosen", disabled=not pick, key="edw_restore_go", **STRETCH):
+            for i in [i for i in idx if ex[i] in pick]:
+                ex.pop(i, None)
+            flash("Restored. Run the transformation again.")
+            st.rerun()
+        if c2.button("Restore all", key="edw_restore_all", **STRETCH):
+            ex.clear()
+            flash("All rows restored. Run the transformation again.")
+            st.rerun()
+        c3.download_button("Download the deleted rows (CSV)", d.to_csv(index=False).encode("utf-8"), "edw_deleted_rows.csv", "text/csv", **STRETCH)
+
+
+# ---- tab 5: reconcile ---------------------------------------------------------------------------------------------------------
 def _edw_tab_recon():
     ss = st.session_state
     res = ss.get("edw_res")
     if res is None:
-        st.markdown('<p class="note">Run the transformation on the first tab.</p>', unsafe_allow_html=True)
+        st.markdown('<p class="note">Run the transformation in step 1.</p>', unsafe_allow_html=True)
         return
     rec = res["recon"]
     bad = int((rec["Status"] == "CHECK").sum())
+    ex = _edw_excl()
+    if ex:
+        raw = ss.edw_raw
+        banner(f"<b>{len(ex):,} row(s) were deleted before the run</b> ({money(float(_edw_tiv(raw.loc[list(ex)]).sum()))} of TIV). The figures below reconcile the files to the rows that were <i>not</i> deleted.", "info")
     banner("The RMS files agree with the EDW on every measure." if not bad else f"<b>{bad} measure(s) to look at.</b> Each is explained in its note; the policy-line differences are policies split by differing attributes (check E18).",
            "good" if not bad else "warn")
-    st.markdown('<p class="note">Worked out from the EDW file itself, independently of the transformation: TIV by peril, policy lines by peril, the storm-surge and fire-following copies, premium and integrity. '
+    st.markdown('<p class="note">Worked out from the EDW rows themselves, independently of the transformation: TIV by peril, policy lines by peril, the storm-surge and fire-following copies, premium and integrity. '
                 'Premium is shown two ways because each peril line carries the whole policy premium, as in the script.</p>', unsafe_allow_html=True)
     show_df(_style_status(_edw_fmt_recon(rec)))
 
 
+# ---- tab 6: export ------------------------------------------------------------------------------------------------------------
 def _edw_export_files(res, opts, quarter):
-    """Everything for the package, built once per result and file settings."""
     names = edw_mod.file_names(quarter)
-    lb, ab = edw_mod.to_rms_bytes(res["loc"], opts), edw_mod.to_rms_bytes(res["acc"], opts)
-    return {"names": names, "loc": lb, "acc": ab}
+    return {"names": names, "loc": edw_mod.to_rms_bytes(res["loc"], opts), "acc": edw_mod.to_rms_bytes(res["acc"], opts)}
 
 
 def _edw_recon_workbook(res, quarter) -> bytes:
+    ss = st.session_state
+    raw, ex = ss.edw_raw, _edw_excl()
     rec = _edw_fmt_recon(res["recon"])
     info = pd.DataFrame([["Quarter", quarter], ["Engine", f"edw_transform {edw_mod.EDW_VERSION} ({edw_mod.EDW_DATE})"], ["App", f"{APP_VERSION} ({APP_DATE})"], ["Created", _now()],
-                         ["EDW locations", f"{res['rows']:,}"], ["EDW policies", f"{res['policies']:,}"], ["LOC rows", f"{len(res['loc']):,}"], ["ACC rows", f"{len(res['acc']):,}"]] +
+                         ["Rows in the EDW file", f"{len(raw):,}"], ["Rows deleted on Review & fix", f"{len(ex):,}"],
+                         ["TIV of the deleted rows", f"{float(_edw_tiv(raw.loc[list(ex)]).sum()):,.0f}" if ex else "0"], ["Checks skipped", ", ".join(sorted(ss.get("edw_skip_chk", set()))) or "none"],
+                         ["Occupancies skipped (codes left blank)", "; ".join(sorted(ss.get("edw_skip_occ", set()))) or "none"],
+                         ["EDW locations used", f"{res['rows']:,}"], ["EDW policies used", f"{res['policies']:,}"], ["LOC rows", f"{len(res['loc']):,}"], ["ACC rows", f"{len(res['acc']):,}"]] +
                         [[k, f"{v:,} rows"] for k, v in res["lookup_counts"].items()] + [["Lookup note", n_] for n_ in res["lookup_notes"]], columns=["Item", "Value"])
-    sheets = [sheet_from_df("Info", info, widths={0: 28, 1: 60}, autofilter=False), sheet_from_df("Reconciliation", rec, widths={0: 34, 1: 56, 2: 18, 3: 18, 4: 16, 5: 10, 6: 90}),
+    sheets = [sheet_from_df("Info", info, widths={0: 36, 1: 70}, autofilter=False), sheet_from_df("Reconciliation", rec, widths={0: 34, 1: 56, 2: 18, 3: 18, 4: 16, 5: 10, 6: 90}),
               sheet_from_df("Checks", res["checks"], widths={0: 8, 1: 10, 2: 40, 3: 9, 4: 8, 5: 40, 6: 100})]
     if len(res["unmapped_occ"]):
         sheets.append(sheet_from_df("Unmapped occupancy", res["unmapped_occ"], widths={0: 70}))
     if len(res["unmapped_con"]):
         sheets.append(sheet_from_df("Unmapped construction", res["unmapped_con"], widths={0: 50}))
+    if ex:
+        idx = pd.Index(sorted(ex))
+        d = raw.loc[idx].copy()
+        d.insert(0, "Reason", [ex[i] for i in idx])
+        d.insert(0, "EDW file row", idx + 2)
+        sheets.append(sheet_from_df("Deleted rows", d))
     return write_xlsx(sheets)
 
 
@@ -7824,29 +8114,34 @@ def _edw_log(kind, key):
     res = ss.edw_res
     rec = res["recon"].set_index("Measure")
     tiv = float(rec.loc[[m for m in rec.index if m.startswith("Fire")][0], "RMS files"]) if any(m.startswith("Fire") for m in rec.index) else 0.0
+    k = _edw_counts(res)
     ss.lib.log_export({"kind": "export", "account": "amtrust edw", "name": "AmTrust EDW", "period": ss.get("edw_quarter", ""), "profile": "AmTrust EDW", "file": ss.get("edw_name", ""),
-                       "locations": int(res["rows"]), "policies": int(res["policies"]), "tiv": tiv, "fails": int((res["checks"]["Status"] == "FAIL").sum()),
-                       "warns": int((res["checks"]["Status"] == "WARN").sum()), "control_ok": bool((res["recon"]["Status"] != "CHECK").all()), "files": kind})
+                       "locations": int(res["rows"]), "policies": int(res["policies"]), "tiv": tiv, "fails": k["fails"], "warns": k["warns"], "control_ok": bool(k["recon"] == 0), "files": kind})
 
 
 def _edw_tab_export():
     ss = st.session_state
     res = ss.get("edw_res")
     if res is None:
-        st.markdown('<p class="note">Run the transformation on the first tab.</p>', unsafe_allow_html=True)
+        st.markdown('<p class="note">Run the transformation in step 1.</p>', unsafe_allow_html=True)
         return
     quarter = ss.get("edw_quarter", "")
     opts = {"date_format": ss.get("edw_datefmt", "%Y-%m-%d"), "unknown_year": ss.get("edw_unkyear", "blank")}
-    fails = int((res["checks"]["Status"] == "FAIL").sum())
+    k = _edw_counts(res)
     ok_to_go = True
-    if res["blocked"]:
-        banner(f"<b>Export is blocked:</b> {len(res['unmapped_occ'])} occupancy description(s) have no code. Give them a code on the Review tab.", "bad")
+    if _edw_stale():
+        banner("You have deleted or restored rows, or changed a lookup, since the last run. Run the transformation again (step 1, or Review &amp; fix) before exporting.", "warn")
+    if k["blocked"]:
+        banner("<b>Export is blocked:</b> some occupancy descriptions have no code. On Review &amp; fix give them a code, skip them or delete their locations.", "bad")
         ok_to_go = st.checkbox("Export anyway - OCCSCHEME, OCCTYPE and AIROccupancyCode stay blank for those locations", False, key="edw_force")
-    elif fails:
-        banner(f"{fails} critical check(s) are failing. You can still download, but RMS may reject the files (for example, the same account and location number twice).", "warn")
+    elif k["fails"]:
+        banner(f"{k['fails']} critical check(s) are failing. You can still download, but RMS may reject the files (for example, the same account and location number twice).", "warn")
     else:
         banner("Ready for RMS.", "good")
-    st.markdown(f"Files will be named **{edw_mod.file_names(quarter)['loc']}** and **{edw_mod.file_names(quarter)['acc']}** (tab-delimited), dates as **{edw_mod.DATE_FORMATS[opts['date_format']]}**, unknown year built **{edw_mod.UNKNOWN_YEAR_CHOICES[opts['unknown_year']].lower()}**. Change these on the first tab.")
+    ex = _edw_excl()
+    if ex:
+        st.markdown(f'<p class="note"><b>{len(ex):,} row(s) deleted</b> on Review &amp; fix are not in these files. They are listed on the Deleted rows sheet of the reconciliation workbook.</p>', unsafe_allow_html=True)
+    st.markdown(f"Files will be named **{edw_mod.file_names(quarter)['loc']}** and **{edw_mod.file_names(quarter)['acc']}** (tab-delimited), dates as **{edw_mod.DATE_FORMATS[opts['date_format']]}**, unknown year built **{edw_mod.UNKNOWN_YEAR_CHOICES[opts['unknown_year']].lower()}**. Change these in step 1.")
     key = (ss.get("edw_res_key"), json.dumps(opts, sort_keys=True), quarter)
     E = ss.get("edw_export") or {}
     if E.get("key") != key:
@@ -7882,26 +8177,461 @@ def _edw_tab_export():
         show_df(edw_mod.format_dates(res["acc"].head(200), opts["date_format"], opts["unknown_year"]))
 
 
+# ---- tab 2: the exposure dashboard --------------------------------------------------------------------------------------------
+DASH_VIEWS = ["Map", "Exposure profile", "Portfolio mix", "Perils & terms", "Pipeline", "Concentrations", "Explorer", "Data"]
+BASEMAPS = {"Light": "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json", "Dark": "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+            "Streets": "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json", "None (no tiles - use if the map stays blank)": None}
+DASH_MEASURES = {**dash_mod.MEASURES, "Avg TIV per location": "Avg TIV", "Premium per $1k TIV": "Rate per $1k TIV"} if dash_mod else {}
+_RATIO_MEASURES = ("Avg TIV", "Rate per $1k TIV")
+_TABLE_FMT = {"Locations": "{:,.0f}", "Policies": "{:,.0f}", "TIV": "${:,.0f}", "Building": "${:,.0f}", "Contents": "${:,.0f}", "BI": "${:,.0f}", "Premium": "${:,.0f}", "Avg TIV": "${:,.0f}",
+              "% of TIV": "{:.1f}%", "Rate per $1k TIV": "{:.2f}", "Locations covered": "{:,.0f}", "Locations not covered": "{:,.0f}", "% of locations": "{:.1f}%", "TIV covered": "${:,.0f}"}
+
+
+def _chart(ch):
+    if ch is None:
+        st.caption("Nothing to show for these filters.")
+        return
+    try:
+        st.altair_chart(ch, **STRETCH)
+    except TypeError:
+        st.altair_chart(ch, use_container_width=True)
+
+
+def _tbl(t: pd.DataFrame, **kw):
+    f = {c: _TABLE_FMT[c] for c in t.columns if c in _TABLE_FMT}
+    try:
+        show_df(t.style.format(f, na_rep=""), **kw)
+    except Exception:
+        show_df(t, **kw)
+
+
+def _edw_dash_data():
+    ss = st.session_state
+    raw = ss.get("edw_raw")
+    if raw is None or "PolicyNumber" not in raw.columns:
+        return None
+    ex = _edw_excl()
+    leave = bool(ss.get("dsh_leave", True)) and bool(ex)
+    key = (ss.get("edw_sig"), hashlib.md5(json.dumps(sorted(ex)).encode()).hexdigest() if leave else "all")
+    c = ss.get("edw_dash_cache")
+    if not c or c[0] != key:
+        with st.spinner("Preparing the dashboard (a few seconds)..."):
+            d = dash_mod.prepare(raw.drop(index=list(ex)) if leave else raw)
+        ss.edw_dash_cache = (key, d)
+        return d
+    return c[1]
+
+
+def _dash_reset(keys):
+    for k in keys:
+        st.session_state[k] = [] if isinstance(st.session_state.get(k), list) else ("" if isinstance(st.session_state.get(k), str) else False)
+
+
+def _dash_filters(d):
+    """The filter bar. Returns the filter dict for dash_mod.filter_mask."""
+    opts = lambda col: [str(c) for c in d[col].cat.categories]  # noqa: E731
+    f = {}
+    c1, c2, c3, c4 = st.columns(4)
+    f["Profit centre"] = c1.multiselect("Profit centre", opts("Profit centre"), key="dsh_pc", placeholder="All")
+    f["Product"] = c2.multiselect("Product", opts("Product"), key="dsh_prod", placeholder="All")
+    f["Business"] = c3.multiselect("New or renewal", ["New", "Renewal"], key="dsh_biz", placeholder="All",
+                                   help="Read from the policy number: the last two digits are the term - 00 is new business, 01 and above are renewals. The rollup has no new / renewal flag of its own.")
+    f["Region"] = c4.multiselect("Region", opts("Region"), key="dsh_reg", placeholder="All")
+    keys = ["dsh_pc", "dsh_prod", "dsh_biz", "dsh_reg"]
+    with st.expander("More filters"):
+        m1, m2, m3, m4 = st.columns(4)
+        f["State"] = m1.multiselect("State", opts("State"), key="dsh_state", placeholder="All")
+        f["Company"] = m2.multiselect("Company", opts("Company"), key="dsh_comp", placeholder="All")
+        f["Line"] = m3.multiselect("Line (LOB)", opts("Line"), key="dsh_line", placeholder="All")
+        f["Construction"] = m4.multiselect("Construction", opts("Construction"), key="dsh_con", placeholder="All")
+        n1, n2, n3, n4 = st.columns(4)
+        f["Year built"] = n1.multiselect("Year built", dash_mod.YB_LABELS, key="dsh_yb", placeholder="All")
+        f["Stories"] = n2.multiselect("Stories", dash_mod.STORY_LABELS, key="dsh_sty", placeholder="All")
+        f["TIV band"] = n3.multiselect("Location TIV", [str(c) for c in d["TIV band"].cat.categories], key="dsh_tivb", placeholder="All")
+        f["cover"] = n4.multiselect("Must have cover for", ["EQ", "Flood", "Wind", "Terror"], key="dsh_cover", placeholder="Any",
+                                    format_func=lambda x: {"EQ": "Earthquake", "Flood": "Flood", "Wind": "Wind / hail", "Terror": "Terrorism"}[x])
+        p1, p2, p3 = st.columns([2, 2, 2])
+        f["text"] = p1.text_input("Policy number or insured contains", key="dsh_text")
+        f["occupancy"] = p2.text_input("Occupancy contains", key="dsh_occ")
+        f["coords"] = p3.checkbox("Only locations with coordinates", key="dsh_coords")
+        eff = d["Effective"].dropna()
+        if len(eff):
+            dr = st.date_input("Policy starts between", value=(eff.min().date(), eff.max().date()), min_value=eff.min().date(), max_value=eff.max().date(), key="dsh_dates")
+            if isinstance(dr, (tuple, list)) and len(dr) == 2 and (dr[0] > eff.min().date() or dr[1] < eff.max().date()):
+                f["start"] = (dr[0], dr[1])
+        keys += ["dsh_state", "dsh_comp", "dsh_line", "dsh_con", "dsh_yb", "dsh_sty", "dsh_tivb", "dsh_cover", "dsh_text", "dsh_occ", "dsh_coords"]
+        st.button("Reset all filters", key="dsh_reset", on_click=lambda: (_dash_reset(keys), st.session_state.pop("dsh_dates", None)))
+        if st.session_state.get("edw_excl"):
+            st.checkbox("Leave out the rows deleted on Review & fix", True, key="dsh_leave")
+    return f
+
+
+def _dash_kpis(df, d):
+    t = dash_mod.totals(df)
+    full = float(d["TIV"].sum()) or 1.0
+    kpis([("Locations", f"{t['locations']:,}", f"{t['locations'] / max(len(d), 1) * 100:.0f}% of the file", ""), ("Policies", f"{t['policies']:,}", f"{t['coords']:.1f}% of locations have coordinates", ""),
+          ("TIV", money(t["tiv"]), f"{t['tiv'] / full * 100:.1f}% of the file", ""), ("Premium", money(t["premium"]), f"${t['rate']:.2f} per $1,000 of TIV", ""),
+          ("Average TIV", money(t["avg"]), "per location", ""), ("Building / contents / BI", f"{t['building'] / max(t['tiv'], 1) * 100:.0f} / {t['contents'] / max(t['tiv'], 1) * 100:.0f} / {t['bi'] / max(t['tiv'], 1) * 100:.0f}%", "share of TIV", "")])
+
+
+def _measure_pick(key_prefix, allow_ratio=True, split_opts=True):
+    c1, c2 = st.columns([2, 2])
+    labs = [k for k, v in DASH_MEASURES.items() if allow_ratio or v not in _RATIO_MEASURES]
+    m = c1.selectbox("Measure", labs, key=f"{key_prefix}_m")
+    mcol = DASH_MEASURES[m]
+    sp = None
+    if split_opts:
+        spl = c2.selectbox("Split by", ["None", "Profit centre", "Product", "Business (new / renewal)", "Region"], key=f"{key_prefix}_sp", disabled=mcol in _RATIO_MEASURES)
+        sp = None if (spl == "None" or mcol in _RATIO_MEASURES) else dash_mod.DIMENSIONS[spl]
+    return mcol, sp
+
+
+def _chart_block(df, total, dim_label, mcol, split, order=None, horizontal=False, top=None, height=270, title=None):
+    col = dash_mod.DIMENSIONS[dim_label]
+    sp = None if split == col else split
+    x = df
+    if top:
+        keep = df.groupby(col, observed=True)[mcol if mcol in dash_mod.SUMMED else "TIV"].sum().nlargest(top).index
+        x = df[df[col].isin(keep)]
+    s = dash_mod.summarize(x, [col] + ([sp] if sp else []), total)
+    st.markdown(f"**{title or dim_label}**")
+    if not len(s):
+        st.caption("Nothing to show for these filters.")
+        return s
+    _chart(dash_mod.bar_chart(s, col, mcol, split=sp, order=order, horizontal=horizontal, height=height if not horizontal else max(height, 24 * min(len(s) if not sp else s[col].nunique(), 40) + 40),
+                              labels=(sp is None)))
+    return s
+
+
+def _dash_map(df):
+    import pydeck as pdk
+    ss = st.session_state
+    c1, c2, c3 = st.columns([2.2, 1.6, 1.6])
+    mode = c1.radio("Map", ["3D hexagons", "Heat map", "Every location"], horizontal=True, key="dsh_mapmode", label_visibility="collapsed")
+    base = c2.selectbox("Basemap", list(BASEMAPS), key="dsh_base")
+    ramp = c3.selectbox("Colours", list(dash_mod.RAMPS), key="dsh_ramp") if mode != "Every location" else None
+    located = int(df["Has coords"].sum())
+    if not located:
+        st.info("None of these locations has usable coordinates.")
+        return
+    view = dash_mod.fit_view(df["Lon"], df["Lat"])
+    tip_style = {"style": {"backgroundColor": NAVY, "color": "white", "fontSize": "12px", "borderRadius": "4px", "padding": "6px 9px"}}
+    layers, legend_html, table = [], "", None
+    pitch = 0
+    if mode == "3D hexagons":
+        a, b, c, e = st.columns(4)
+        metric = a.selectbox("Measure", ["TIV", "Premium", "Locations"], key="dsh_hexm")
+        size = b.slider("Hexagon size (km)", 5, 100, 25, 5, key="dsh_hexsize", help="Centre to corner. Equal-area hexagons.")
+        scale = c.selectbox("Height / colour scale", ["sqrt", "linear", "log"], key="dsh_hexscale", help="sqrt lifts the smaller concentrations so they are not lost next to the big ones.")
+        tilt = e.checkbox("3D columns", True, key="dsh_tilt")
+        cells = dash_mod.hex_cells(df, size)
+        sc = dash_mod.style_cells(cells, metric, scale, ramp)
+        hmult = st.slider("Column height", 1, 20, 8, key="dsh_hexh") if tilt else 0
+        pitch = 45 if tilt else 0
+        layers.append(pdk.Layer("ColumnLayer", data=sc[["lon", "lat", "norm", "colour", "place", "tiv_s", "prem_s", "locs_s", "pols_s"]], get_position="[lon, lat]", get_elevation="norm", elevation_scale=float(size * 1000 * hmult), radius=float(size * 1000),
+                                disk_resolution=6, coverage=0.9, extruded=bool(tilt), get_fill_color="colour", pickable=True, auto_highlight=True))
+        mx = float(sc["value"].max())
+        lab = (lambda v: dash_mod.fmt_money(v)) if metric != "Locations" else (lambda v: f"{v:,.0f}")
+        grad = ", ".join(f"rgb({r},{g},{b_})" for r, g, b_, _ in dash_mod.ramp_colours(np.linspace(0, 1, 6), ramp).tolist())
+        legend_html = (f'<div style="display:flex;align-items:center;gap:10px;font-size:.8rem;color:#5A6B85"><span>0</span><div style="flex:0 0 260px;height:10px;border-radius:5px;background:linear-gradient(90deg,{grad})"></div>'
+                       f'<span>{lab(mx)} in the largest hexagon · {len(sc):,} hexagons of {size} km · {metric} · {scale} scale</span></div>')
+        table = sc.sort_values("value", ascending=False).head(15)
+    elif mode == "Heat map":
+        a, b = st.columns(2)
+        metric = a.selectbox("Measure", ["TIV", "Premium", "Locations"], key="dsh_heatm")
+        rad = b.slider("Spread (pixels)", 10, 90, 35, 5, key="dsh_heatr")
+        cells = dash_mod.hex_cells(df, 8)
+        sc = dash_mod.style_cells(cells, metric, "sqrt", ramp)
+        layers.append(pdk.Layer("HeatmapLayer", data=sc[["lon", "lat", "norm"]], get_position="[lon, lat]", get_weight="norm", radius_pixels=int(rad), intensity=2.2, threshold=0.03, aggregation="SUM",
+                                color_range=dash_mod.ramp_colours(np.linspace(0, 1, 6), ramp)[:, :3].tolist()))
+        legend_html = f'<div style="font-size:.8rem;color:#5A6B85">Heat of {metric} (square-root weighted so smaller concentrations still show) · hover is not available on the heat map - use 3D hexagons for numbers.</div>'
+        table = dash_mod.style_cells(dash_mod.hex_cells(df, 25), metric, "sqrt", ramp).sort_values("value", ascending=False).head(15)
+    else:
+        a, b, c = st.columns(3)
+        by = a.selectbox("Colour by", ["Profit centre", "Product", "Business (new / renewal)", "Region", "Location TIV band", "Year built", "Stories", "Construction", "None"], key="dsh_ptcol")
+        size_tiv = b.checkbox("Size by TIV", True, key="dsh_ptsize")
+        cap = c.selectbox("Points drawn", ["All", "100,000 (largest TIV)", "50,000 (largest TIV)", "25,000 (largest TIV)"], key="dsh_ptcap", help="Every location is a point. A smaller number keeps the map quick on a slow connection.")
+        mx = None if cap == "All" else int(cap.split(" ")[0].replace(",", ""))
+        pts, leg, shown, total = dash_mod.point_frame(df, dash_mod.DIMENSIONS[by] if by != "None" else None, size_tiv, mx)
+        for hexc, g in pts.groupby("hex", sort=False):                 # one layer per colour: the colour is sent once, not with every point
+            rgb = [int(hexc[i:i + 2], 16) for i in (1, 3, 5)] + [195]
+            cols_ = ["lon", "lat", "rad", "n", "c", "v"] if size_tiv else ["lon", "lat", "n", "c", "v"]
+            layers.append(pdk.Layer("ScatterplotLayer", data=g[cols_], get_position="[lon, lat]", get_radius=("rad" if size_tiv else 2.6), radius_units="pixels", get_fill_color=rgb, pickable=True,
+                                    stroked=False, radius_min_pixels=1.2, radius_max_pixels=12))
+        legend_html = '<div style="display:flex;flex-wrap:wrap;gap:14px;font-size:.82rem;color:#33415C">' + "".join(
+            f'<span><span style="display:inline-block;width:10px;height:10px;border-radius:5px;background:{h};margin-right:5px"></span>{k}</span>' for k, h in leg.items()) + \
+            f'<span style="color:#5A6B85">· {shown:,} of {total:,} located locations drawn</span></div>'
+    html = ("<b>{place} area</b><br/>TIV {tiv_s}<br/>Premium {prem_s}<br/>{locs_s} locations · {pols_s} policies" if mode == "3D hexagons" else "<b>{n}</b><br/>{c} · TIV {v}")
+    deck_kw = dict(layers=layers, initial_view_state=pdk.ViewState(latitude=view["latitude"], longitude=view["longitude"], zoom=view["zoom"], pitch=pitch, bearing=0), tooltip={"html": html, **tip_style})
+    style = BASEMAPS[base]
+    deck = pdk.Deck(map_provider="carto", map_style=style, **deck_kw) if style else pdk.Deck(map_provider=None, **deck_kw)
+    try:
+        st.pydeck_chart(deck, height=640)
+    except TypeError:
+        st.pydeck_chart(deck)
+    st.markdown(legend_html, unsafe_allow_html=True)
+    nolo = len(df) - located
+    st.markdown(f'<p class="note">{located:,} of {len(df):,} locations ({located / max(len(df), 1) * 100:.1f}%) have usable coordinates and are drawn; {nolo:,} have none. The map tiles come from a public tile service - if the map is blank behind the columns, choose <i>None</i> as the basemap.</p>', unsafe_allow_html=True)
+    if table is not None and len(table):
+        tot = float(df["TIV"].sum()) or 1.0
+        t = pd.DataFrame({"Largest concentrations": table["Place"].fillna("").values, "Centre (lat, lon)": [f"{a:.2f}, {b:.2f}" for a, b in zip(table["lat"], table["lon"])], "Locations": table["Locations"].values,
+                          "Policies": table["Policies"].values, "TIV": table["TIV"].values, "% of TIV": table["TIV"].values / tot * 100, "Premium": table["Premium"].values})
+        _tbl(t)
+
+
+def _dash_profile(df, total):
+    mcol, sp = _measure_pick("dshp")
+    g1, g2 = st.columns(2, gap="large")
+    with g1:
+        _chart_block(df, total, "Year built", mcol, sp, order=dash_mod.YB_LABELS)
+        _chart_block(df, total, "Floor area", mcol, sp, order=dash_mod.AREA_LABELS)
+        _chart_block(df, total, "Location TIV band", mcol, sp, order=[str(c) for c in df["TIV band"].cat.categories], title="Location size (TIV per location)")
+        _chart_block(df, total, "Construction", mcol, sp, horizontal=True)
+    with g2:
+        _chart_block(df, total, "Stories", mcol, sp, order=dash_mod.STORY_LABELS)
+        _chart_block(df, total, "Roof age", mcol, sp, order=dash_mod.ROOF_LABELS, title="Roof age at policy start (where the roof year is known)")
+        _chart_block(df, total, "Deductible", mcol, sp, order=dash_mod.DED_LABELS, title="Deductible (all other perils amount)")
+        _chart_block(df, total, "Occupancy", mcol, sp, horizontal=True, top=15, title="Occupancy - 15 largest")
+    with st.expander("The numbers behind these charts"):
+        for lab in ("Year built", "Stories", "Floor area", "Roof age", "Location TIV band", "Deductible", "Construction"):
+            st.markdown(f"**{lab}**")
+            _tbl(dash_mod.summarize(df, dash_mod.DIMENSIONS[lab], total))
+
+
+def _dash_mix(df, total):
+    mcol, sp = _measure_pick("dshm")
+    a, b = st.columns([1.15, 1], gap="large")
+    with a:
+        st.markdown("**Profit centre x product**")
+        pv = dash_mod.pivot(df, "Profit centre", "Product", mcol if mcol not in _RATIO_MEASURES else "TIV")
+        _chart(dash_mod.heat_chart(pv, "Profit centre", mcol if mcol not in _RATIO_MEASURES else "TIV", 300))
+    with b:
+        _chart_block(df, total, "Profit centre", mcol, dash_mod.DIMENSIONS["Business (new / renewal)"] if sp is None and mcol not in _RATIO_MEASURES else sp, horizontal=True,
+                     title="Profit centre - new and renewal" if sp is None else "Profit centre")
+    a, b = st.columns(2, gap="large")
+    with a:
+        _chart_block(df, total, "Term", mcol, sp, order=[str(c) for c in df["Term"].cat.categories], title="Term - new business and number of renewals")
+    with b:
+        _chart_block(df, total, "Company", mcol, sp, horizontal=True)
+    a, b = st.columns([1.5, 1], gap="large")
+    with a:
+        _chart_block(df, total, "State", mcol, sp, horizontal=True, top=20, title="State - 20 largest", height=520)
+    with b:
+        _chart_block(df, total, "Region", mcol, sp)
+        _chart_block(df, total, "Line (LOB)", mcol, sp)
+    with st.expander("The numbers behind these charts"):
+        for lab in ("Profit centre", "Product", "Business (new / renewal)", "Term", "Company", "Region", "State"):
+            st.markdown(f"**{lab}**")
+            _tbl(dash_mod.summarize(df, dash_mod.DIMENSIONS[lab], total))
+        st.markdown("**Profit centre x product (TIV)**")
+        show_df(dash_mod.pivot(df, "Profit centre", "Product", "TIV").style.format({c: "${:,.0f}" for c in dash_mod.pivot(df, "Profit centre", "Product", "TIV").columns[1:]}))
+
+
+def _dash_perils(df, total):
+    st.markdown("**What is covered**")
+    ct = dash_mod.cover_table(df)
+    a, b = st.columns([1.2, 1], gap="large")
+    with a:
+        _tbl(ct)
+    with b:
+        import altair as alt
+        c2 = ct.assign(v=ct["TIV covered"] / dash_mod.unit_for(ct["TIV covered"].max())[0], lab=ct["% of TIV"].map("{:.1f}%".format))
+        div, suf = dash_mod.unit_for(ct["TIV covered"].max())
+        ch = alt.Chart(c2).mark_bar(color=dash_mod.BLUE, cornerRadiusEnd=2).encode(y=alt.Y("Cover:N", sort=None, axis=alt.Axis(title=None)), x=alt.X("v:Q", axis=alt.Axis(title=f"TIV covered (${suf})")),
+                                                                              tooltip=["Cover:N", alt.Tooltip("lab:N", title="% of TIV")])
+        _chart(dash_mod._style(ch + alt.Chart(c2).mark_text(align="left", dx=4, fontSize=10, color="#33415C").encode(y=alt.Y("Cover:N", sort=None), x="v:Q", text="lab:N"), 190))
+    st.markdown("**Where it is covered**")
+    mcol, sp = _measure_pick("dshc", allow_ratio=False)
+    peril = st.radio("Show cover for", ["Earthquake", "Flood", "Wind / hail", "Terrorism"], horizontal=True, key="dshc_peril")
+    flag = {"Earthquake": "EQ covered", "Flood": "Flood covered", "Wind / hail": "Wind covered", "Terrorism": "Terror covered"}[peril]
+    x = df[df[flag]]
+    a, b = st.columns(2, gap="large")
+    with a:
+        _chart_block(x, total, "State", mcol, sp, horizontal=True, top=15, title=f"{peril} cover - 15 largest states")
+    with b:
+        _chart_block(x, total, "Profit centre", mcol, sp, horizontal=True, title=f"{peril} cover by profit centre")
+    st.markdown("**Terms**")
+    a, b = st.columns(2, gap="large")
+    with a:
+        _chart_block(df, total, "Wind deductible", mcol, sp, order=[str(c) for c in df["Wind deductible"].cat.categories if (df["Wind deductible"] == c).any()], title="Wind / hail deductible")
+    with b:
+        _chart_block(df[df["EQ covered"]], total, "EQ deductible", mcol, sp, order=[str(c) for c in df["EQ deductible"].cat.categories if ((df["EQ deductible"] == c) & df["EQ covered"]).any()], title="Earthquake deductible (locations with EQ cover)")
+    a, b = st.columns(2, gap="large")
+    for col, which in ((a, "EQ"), (b, "Flood")):
+        with col:
+            lim = dash_mod.policy_limits(df, which)
+            st.markdown(f"**{'Earthquake' if which == 'EQ' else 'Flood'} policy limits** (largest per policy; number of policies)")
+            if len(lim):
+                import altair as alt
+                ch = alt.Chart(lim).mark_bar(color=dash_mod.TEAL if which == "EQ" else dash_mod.GOLD, cornerRadiusEnd=2).encode(x=alt.X("Limit band:N", sort=list(lim["Limit band"]), axis=alt.Axis(title=None, labelAngle=-30)),
+                                                                                                                   y=alt.Y("Policies:Q", axis=alt.Axis(title="Policies")), tooltip=["Limit band:N", "Policies:Q", alt.Tooltip("TIV:Q", format=",.0f")])
+                _chart(dash_mod._style(ch, 240))
+            else:
+                st.caption("No policies with this cover.")
+
+
+def _dash_pipeline(df, total):
+    mcol, sp = _measure_pick("dshl", split_opts=False)
+    biz = dash_mod.DIMENSIONS["Business (new / renewal)"] if mcol not in _RATIO_MEASURES else None
+    _chart_block(df, total, "Policy start month", mcol, biz, order=[str(c) for c in df["Start month"].cat.categories], title="Written - by policy start month (new and renewal)")
+    _chart_block(df, total, "Policy expiry month", mcol, biz, order=[str(c) for c in df["Expiry month"].cat.categories], title="Renewals due - by policy expiry month")
+    with st.expander("The numbers behind these charts"):
+        for lab in ("Policy start month", "Policy expiry month"):
+            st.markdown(f"**{lab}**")
+            _tbl(dash_mod.summarize(df, dash_mod.DIMENSIONS[lab], total))
+
+
+def _dash_conc(df, total):
+    c = dash_mod.concentration(df)
+    if not c:
+        st.caption("Nothing to show for these filters.")
+        return
+    kpis([("Top 10 policies", f"{c['top10_policies']:.1f}%", "of TIV", ""), ("Largest location", money(c["top_location"]), "TIV", ""), ("Largest state", c["top_state"], f"{c['top_state_share']:.1f}% of TIV", ""),
+          ("Top 5 states", f"{c['top5_states']:.1f}%", f"{c['states']} states in all", ""), ("Largest ZIP", c["top_zip"], money(c["top_zip_tiv"]), ""), ("State HHI", f"{c['hhi_states']:,.0f}", "0 = spread, 10,000 = one state", "")])
+    a, b = st.columns(2, gap="large")
+    with a:
+        st.markdown("**Largest policies**")
+        _tbl(dash_mod.policy_table(df, 25))
+    with b:
+        lvl = st.radio("Largest", ["ZIP", "City", "County"], horizontal=True, key="dshk_lvl")
+        _tbl(dash_mod.place_table(df, lvl, 25))
+    st.markdown("**Largest locations**")
+    _tbl(dash_mod.location_table(df, 25))
+
+
+def _collapse(df, col, measure, keep):
+    """Keep the `keep` largest categories of a column and call the rest 'All others'."""
+    c = df[col].astype(str)
+    top = df.groupby(col, observed=True)[measure if measure in dash_mod.SUMMED else "TIV"].sum().nlargest(keep).index.astype(str)
+    return df.assign(**{col: pd.Categorical(c.where(c.isin(top), "All others"))})
+
+
+def _dash_explorer(df, total):
+    labels = list(dash_mod.DIMENSIONS)
+    a, b, c = st.columns(3)
+    rl = a.selectbox("Rows", labels, index=labels.index("Profit centre"), key="dshe_r")
+    cl = b.selectbox("Columns", ["None"] + labels, index=1 + labels.index("Year built"), key="dshe_c")
+    ml = c.selectbox("Measure", [k for k, v in DASH_MEASURES.items() if v not in _RATIO_MEASURES], key="dshe_m")
+    mcol = DASH_MEASURES[ml]
+    rc, cc = dash_mod.DIMENSIONS[rl], (dash_mod.DIMENSIONS[cl] if cl != "None" else None)
+    if cc == rc:
+        st.info("Choose two different fields.")
+        return
+    x = df
+    if rc not in dash_mod.CATEGORICAL_ORDER_NUMERIC and df[rc].nunique() > 40:
+        x = _collapse(x, rc, mcol, 40)
+        st.caption("The 40 largest rows are shown; the rest are 'All others'.")
+    if cc and cc not in dash_mod.CATEGORICAL_ORDER_NUMERIC and df[cc].nunique() > 14:
+        x = _collapse(x, cc, mcol, 14)
+        st.caption("The 14 largest columns are shown; the rest are 'All others'.")
+    pv = dash_mod.pivot(x, rc, cc, mcol)
+    if cc:
+        _chart(dash_mod.heat_chart(pv, rc, mcol, max(240, 26 * len(pv))))
+    num = [c_ for c_ in pv.columns if c_ != rc]
+    fmt = "{:,.0f}" if mcol in ("Locations", "Policies") else "${:,.0f}"
+    show_df(pv.style.format({c_: fmt for c_ in num}))
+    st.download_button("Download this table (CSV)", pv.to_csv(index=False).encode("utf-8"), "edw_dashboard_pivot.csv", "text/csv", key="dshe_dl")
+
+
+def _dash_data(df, d, f):
+    ss = st.session_state
+    raw = ss.edw_raw
+    st.markdown(f"**{len(df):,} locations** match the filters. The first 1,000 are shown (largest TIV first).")
+    cols = ["Row", "Policy", "Insured", "Address", "City", "State", "ZIP", "Profit centre", "Product", "Business", "Year built", "Stories", "Floor area", "TIV", "Premium"]
+    t = df.nlargest(1000, "TIV")[cols].copy()
+    for c in ("City", "State", "ZIP", "Profit centre", "Product", "Business", "Year built", "Stories", "Floor area"):
+        t[c] = t[c].astype(str)
+    _tbl(t.rename(columns={"Row": "EDW file row"}))
+    key = (ss.get("edw_sig"), dash_mod.describe_filters(f), len(df), float(df["TIV"].sum()))
+    ca, cb = st.columns(2)
+    with ca:
+        st.markdown("**Filtered rows - the EDW file's own columns (CSV)**")
+        if ss.get("dsh_csv", (None,))[0] != key:
+            if st.button("Prepare the CSV", key="dsh_csv_go"):
+                with st.spinner("Writing the rows..."):
+                    ss.dsh_csv = (key, raw.loc[df.index].to_csv(index=False).encode("utf-8"))
+                st.rerun()
+        else:
+            st.download_button("Download the filtered rows (CSV)", ss.dsh_csv[1], "edw_filtered_rows.csv", "text/csv", key="dsh_csv_dl")
+    with cb:
+        st.markdown("**Every table on this dashboard (Excel)**")
+        if ss.get("dsh_xlsx", (None,))[0] != key:
+            if st.button("Build the workbook", key="dsh_x_go"):
+                with st.spinner("Building the workbook..."):
+                    tabs = dash_mod.summary_tables(df, dash_mod.describe_filters(f))
+                    ss.dsh_xlsx = (key, write_xlsx([sheet_from_df(n_[:31], t_, autofilter=len(t_) > 0) for n_, t_ in tabs.items()]))
+                st.rerun()
+        else:
+            st.download_button("Download the dashboard workbook (.xlsx)", ss.dsh_xlsx[1], "EDW_Exposure_Dashboard.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="dsh_x_dl")
+
+
+@_fragment
+def _edw_dashboard():
+    """Filters and charts rerun on their own (a fragment), so moving a filter does not re-run the other tabs."""
+    ss = st.session_state
+    d = _edw_dash_data()
+    if d is None:
+        st.markdown('<p class="note">Load the EDW rollup in step 1.</p>', unsafe_allow_html=True)
+        return
+    f = _dash_filters(d)
+    df = d[dash_mod.filter_mask(d, f)]
+    txt = dash_mod.describe_filters(f)
+    st.markdown(f'<p class="note">{"<b>Filters:</b> " + txt if txt else "No filters - the whole file."}</p>', unsafe_allow_html=True)
+    if not len(df):
+        banner("No locations match these filters.", "warn")
+        return
+    _dash_kpis(df, d)
+    sel = None
+    if hasattr(st, "segmented_control"):
+        sel = st.segmented_control("View", DASH_VIEWS, default="Map", key="dsh_view", label_visibility="collapsed")
+    else:
+        sel = st.radio("View", DASH_VIEWS, horizontal=True, key="dsh_view", label_visibility="collapsed")
+    sel = sel or "Map"
+    total = float(df["TIV"].sum())
+    if sel == "Map":
+        _dash_map(df)
+    elif sel == "Exposure profile":
+        _dash_profile(df, total)
+    elif sel == "Portfolio mix":
+        _dash_mix(df, total)
+    elif sel == "Perils & terms":
+        _dash_perils(df, total)
+    elif sel == "Pipeline":
+        _dash_pipeline(df, total)
+    elif sel == "Concentrations":
+        _dash_conc(df, total)
+    elif sel == "Explorer":
+        _dash_explorer(df, total)
+    else:
+        _dash_data(df, d, f)
+
+
+def _edw_tab_dashboard():
+    if dash_mod is None:
+        st.error(f"The dashboard module could not be loaded ({DASH_IMPORT_ERROR}). Put edw_dashboard_v3_1_0.py next to app.py and redeploy.")
+        return
+    st.markdown('<p class="note">The exposure picture of the file you loaded: the map, the profile of the buildings, the mix of the book, the perils and terms, the renewal pipeline and the concentrations. '
+                'TIV = building and other + contents + business income, as in the transformation. It uses the file as loaded - no lookups needed.</p>', unsafe_allow_html=True)
+    _edw_dashboard()
+
+
+# ---- the page -----------------------------------------------------------------------------------------------------------------
 def page_edw():
     ss = st.session_state
     st.markdown("##### AmTrust EDW to RMS")
     if edw_mod is None:
-        st.error(f"The EDW engine could not be loaded ({EDW_IMPORT_ERROR}). Put edw_transform.py next to app.py and redeploy.")
+        st.error(f"The EDW engine could not be loaded ({EDW_IMPORT_ERROR}). Put edw_transform_v3_1_0.py next to app.py and redeploy.")
         return
     show_flash()
-    st.markdown('<p class="note">The quarterly EDW rollup in, RMS LOC and ACC files out - the EDW_Data_Cleansing.py rules, with the lookups kept here and the result reconciled back to the EDW. '
+    st.markdown('<p class="note">The quarterly EDW rollup in, RMS LOC and ACC files out - the EDW_Data_Cleansing.py rules, with the lookups kept here and the result reconciled back to the EDW - and an exposure dashboard of the same file. '
                 'This is separate from the SOV flow: the SOV pages and accounts are untouched.</p>', unsafe_allow_html=True)
-    tabs = st.tabs(["1  Load & transform", "2  Lookups", "3  Review & fix", "4  Reconcile", "5  Export"])
-    with tabs[0]:
-        _edw_tab_load()
-    with tabs[1]:
-        _edw_tab_lookups()
-    with tabs[2]:
-        _edw_tab_review()
-    with tabs[3]:
-        _edw_tab_recon()
-    with tabs[4]:
-        _edw_tab_export()
+    steps = ["1  Load & transform", "2  Dashboard", "3  Lookups", "4  Review & fix", "5  Reconcile", "6  Export"]
+    if hasattr(st, "segmented_control"):
+        step = st.segmented_control("Step", steps, default=steps[0], key="edw_step", label_visibility="collapsed")
+    else:
+        step = st.radio("Step", steps, horizontal=True, key="edw_step", label_visibility="collapsed")
+    step = step or steps[0]                       # only the chosen step runs, so the map is not rebuilt every time something is clicked elsewhere
+    {steps[0]: _edw_tab_load, steps[1]: _edw_tab_dashboard, steps[2]: _edw_tab_lookups, steps[3]: _edw_tab_review, steps[4]: _edw_tab_recon, steps[5]: _edw_tab_export}[step]()
 
 
 # ---- main -------------------------------------------------------------------------------------------------------------
