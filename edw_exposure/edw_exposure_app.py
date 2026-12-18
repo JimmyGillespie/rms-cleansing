@@ -163,7 +163,10 @@ def load_new(data: bytes, name: str, sig: str):
         bar.progress(1.0, text=f"Read {len(raw):,} rows in {t1 - t0:,.0f} s")
         st.write("Working out values, geocode precision, distance to coast, hazard bands and data-quality checks.")
         bar2 = st.progress(0.0)
-        d = ex.prepare(raw, progress=lambda m, f=None: bar2.progress(min(float(f or 0), 1.0), text=m))
+        rd_name = None if "ReportDate" in raw.columns else ex.report_date_from_name(name)
+        d = ex.prepare(raw, report_date=rd_name, progress=lambda m, f=None: bar2.progress(min(float(f or 0), 1.0), text=m))
+        if rd_name is not None:
+            d.attrs["report_date_source"] = "file name"
         t2 = time.time()
         d.attrs.update(source=name, raw_columns=len(raw.columns), timings={"read": t1 - t0, "prepare": t2 - t1})
         fast = ex.to_parquet_bytes(raw) if not name.lower().endswith(".parquet") else None
@@ -204,7 +207,7 @@ def activate(sig, d):
 # ----------------------------------------------------------------------------------------------------------------------
 def _meta(sig, d):
     rd = d.attrs.get("report_date")
-    return {"sig": sig, "name": d.attrs.get("source", ""), "report_date": rd.strftime("%Y-%m-%d") if rd is not None else "", "rows": len(d),
+    return {"sig": sig, "name": d.attrs.get("source", ""), "report_date": rd.strftime("%Y-%m-%d") if rd is not None else "", "rows": len(d), "layout": d.attrs.get("layout", ""),
             "tiv": float(d["TIV"].sum()), "loaded": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")}
 
 
@@ -264,7 +267,8 @@ def _date_long(s):
 
 
 def snap_label(m):
-    return f"{_date_long(m.get('report_date'))}: {m['name']}, {m['rows']:,} buildings, {ex.fmt_money(m['tiv'])}"
+    lay = {"full": "full", "condensed": "condensed"}.get(m.get("layout", ""), "")
+    return f"{_date_long(m.get('report_date'))}: {m['name']}, {m['rows']:,} buildings, {ex.fmt_money(m['tiv'])}" + (f" ({lay})" if lay else "")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -272,12 +276,13 @@ def snap_label(m):
 # ----------------------------------------------------------------------------------------------------------------------
 def landing():
     st.title("Property exposure")
-    st.markdown("<p class='ex-sub'>Load the Property EDW extract to map the book, find accumulations, check data quality and see what changed since last month.</p>",
-                unsafe_allow_html=True)
+    st.markdown("<p class='ex-sub'>Load the Property EDW extract to map the book, find accumulations, check data quality and see what changed since last month. "
+                "Either layout works: the full extract (all columns) or the condensed CPP rollup.</p>", unsafe_allow_html=True)
     left, right = st.columns([1.35, 1], gap="large")
     with left:
         up = st.file_uploader("Load an EDW extract", type=["xlsx", "xlsm", "csv", "txt", "parquet"], key="land_up",
-                              help="The full Property EDW extract, as Excel, CSV or Parquet.")
+                              help="The full Property EDW extract or the condensed CPP rollup, as Excel, CSV or Parquet. Without a ReportDate column, a date in the "
+                                   "file name (20261214, 2026-12, Dec 2026) is used as the report date.")
         st.markdown(
             "<p class='ex-note'>A 130,000-row Excel file takes about 25 seconds the first time. CSV takes about 3 seconds and Parquet about 1. "
             "After the first load the extract is kept, so it opens instantly from the list on the right.</p>", unsafe_allow_html=True)
@@ -302,7 +307,8 @@ def landing():
         for m in snaps[:8]:
             c1, c2 = st.columns([4, 1], vertical_alignment="center")
             c1.markdown(f"<div class='ex-saved'><div><div class='n'>{esc(_date_long(m.get('report_date')))}</div>"
-                        f"<div class='m'>{esc(m['name'])}<br>{m['rows']:,} buildings, {esc(ex.fmt_money(m['tiv']))} TIV</div></div></div>", unsafe_allow_html=True)
+                        f"<div class='m'>{esc(m['name'])}<br>{m['rows']:,} buildings, {esc(ex.fmt_money(m['tiv']))} TIV"
+                        f"{', ' + esc(ex.LAYOUT_PHRASE.get(m.get('layout', ''), '').replace('the ', '', 1)) if m.get('layout') else ''}</div></div></div>", unsafe_allow_html=True)
             if c2.button("Open", key=f"open_{m['sig']}", use_container_width=True):
                 d = open_saved(m["sig"])
                 if d is None:
@@ -370,7 +376,9 @@ def sidebar_filters(d) -> dict:
     with st.sidebar:
         st.markdown("<div class='ex-brand'>Property exposure</div>", unsafe_allow_html=True)
         rd_s = f"{rd.day} {rd:%b %Y}" if rd is not None else "not given"
-        st.markdown(f"<div class='ex-ds'><b>{esc(d.attrs.get('source', ''))}</b><br>Report date {esc(rd_s)}"
+        if d.attrs.get("report_date_source") == "file name":
+            rd_s += " (from the file name)"
+        st.markdown(f"<div class='ex-ds'><b>{esc(d.attrs.get('source', ''))}</b><br>{esc(ex.LAYOUTS.get(d.attrs.get('layout'), ''))}<br>Report date {esc(rd_s)}"
                     f"<br>{len(d):,} buildings</div>", unsafe_allow_html=True)
         if st.button("Change extract", icon=":material/swap_horiz:", use_container_width=True, key="chg"):
             st.session_state.pop("sig", None)
@@ -928,10 +936,15 @@ def page_dq(d, x, f):
     kpis([("DQ score", f"{t['dq']:.0f}/100", "TIV-weighted. Each building starts at 100: critical -40, major -15, minor -5 per failed check."),
           ("TIV with a critical issue", f"{x.loc[crit, 'TIV'].sum() / tot * 100:.1f}%", ex.fmt_money(x.loc[crit, "TIV"].sum())),
           ("TIV at area geocode", f"{x.loc[x['Geocode'].astype(str) == 'Area (ZIP / city)', 'TIV'].sum() / tot * 100:.1f}%", "ZIP / city centroid"),
-          ("Checks failing", f"{int((s['Rows'] > 0).sum())} of {len(s)}", None)])
+          ("Checks failing", f"{int((s['Rows'] > 0).sum())} of {int((s['Status'] != 'Not in this file').sum())}",
+           "Checks that need a column this extract does not have are left out" if (s["Status"] == "Not in this file").any() else None)])
     for note in d.attrs.get("schema_notes", []):
         st.caption(":material/info: " + note)
-    view = s[s["Rows"] > 0].copy()
+    nic = s[s["Status"] == "Not in this file"]
+    if len(nic):
+        st.caption(f"Not checked, because {ex.LAYOUT_PHRASE.get(d.attrs.get('layout'), 'this extract')} has no column for them: "
+                   + "; ".join(f"{r.ID} {r.Check.lower()}" for r in nic.itertuples()) + ".")
+    view = s[s["Rows"] > 0].drop(columns=["Status"]).copy()
     view["Severity"] = view["Severity"].map(SEV_TEXT)
     st.markdown("**Checks that fail** (worst first: severity, then TIV affected)")
     ev = st.dataframe(view, use_container_width=True, hide_index=True, on_select="rerun", selection_mode="single-row", key="dq_tbl",
@@ -1134,6 +1147,12 @@ def movers_chart(s, by, n=12):
 def page_compare(d, x, f):
     page_header("Compare two extracts", x, f, "What changed between two extracts, building by building: new business, lapses and value changes, and where they happened.")
     snaps = list_snapshots()
+    if len(snaps) < 2:
+        st.markdown("<p class='ex-note'><b>How to compare two months</b><br>"
+                    "1. Open the later extract (it is the one in the sidebar now).<br>"
+                    "2. Add the earlier extract below. The full extract and the condensed rollup can be mixed.<br>"
+                    "3. Check the baseline and current pickers, then read the waterfall, the hexagon map and the growing and shrinking areas.<br>"
+                    "Every extract you load is kept, so next month you only load the new one and pick last month from the list.</p>", unsafe_allow_html=True)
     with st.expander("Add an extract to compare with", icon=":material/upload_file:", expanded=len(snaps) < 2):
         up2 = st.file_uploader("Another EDW extract", type=["xlsx", "xlsm", "csv", "txt", "parquet"], key="cmp_up", label_visibility="collapsed")
         if up2 is not None:
@@ -1168,6 +1187,12 @@ def page_compare(d, x, f):
         st.error(f"A saved copy could not be opened ({type(e).__name__}). Load that file again with 'Add a file to compare with'.", icon=":material/error:")
         return
     B, C = B0[ex.filter_mask(B0, f)], C0[ex.filter_mask(C0, f)]
+    if B0.attrs.get("layout") and C0.attrs.get("layout") and B0.attrs["layout"] != C0.attrs["layout"]:
+        st.warning(f"The baseline is {ex.LAYOUT_PHRASE[B0.attrs['layout']]} and the current file is {ex.LAYOUT_PHRASE[C0.attrs['layout']]}. Buildings still match, "
+                   "but the rollup's building value includes improvements and betterments and other cover (BuildingAndIBLimit + OtherCoverageLimit), so part of a value change "
+                   "can come from the layout rather than the book. Compare the same layout each month for a clean trend.", icon=":material/warning:")
+    if B0.attrs.get("report_date") is None or C0.attrs.get("report_date") is None:
+        st.caption("One of the extracts has no report date (no ReportDate column and no date in the file name), so check which is earlier yourself.")
     if f:
         st.caption("The sidebar filters apply to both extracts.")
     fkey = hashlib.md5(json.dumps(f, sort_keys=True, default=str).encode()).hexdigest()

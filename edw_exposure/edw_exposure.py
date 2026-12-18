@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 VERSION_DATE = "2026-12-18"
 R_KM = 6371.0088
 KM_PER_MILE = 1.609344
@@ -39,15 +39,17 @@ GEO_FILE = Path(__file__).with_name("edw_geo.npz")
 # schema
 # ----------------------------------------------------------------------------------------------------------------------
 REQUIRED = ["PolicyNumber", "LocationNum", "BuildingNum", "RiskState", "Latitude", "Longitude"]
-# the value columns, with the names the redacted CPP rollup uses as fall-backs
+# the value columns, with the names the condensed CPP rollup uses as fall-backs
 VALUE_ALIASES = {"BuildingLimit": ["BuildingLimit", "BuildingAndIBLimit"], "ContentsLimit": ["ContentsLimit", "ContentsAndIBLimit"],
                  "BusinessIncomeExposure": ["BusinessIncomeExposure"]}
+LAYOUTS = {"full": "Full EDW extract", "condensed": "Condensed CPP rollup"}
+LAYOUT_PHRASE = {"full": "the full EDW extract", "condensed": "the condensed CPP rollup"}
 
 
 # Every EDW column the dashboard reads. Reading only these (about 85 of 233) cuts the time and memory of an Excel load roughly in half;
 # test_used_columns_cover_prepare checks that nothing outside this list is needed.
 USED_COLUMNS = sorted(set("""
-PolicyNumber LocationNum BuildingNum InsuredName RiskAddress RiskCity RiskCounty RiskState RiskZip Latitude Longitude GeoCode ReportDate PolicyEffDate PolicyExpDate
+PolicyNumber LocationNum BuildingNum OtherCoverageLimit InsuredName RiskAddress RiskCity RiskCounty RiskState RiskZip Latitude Longitude GeoCode ReportDate PolicyEffDate PolicyExpDate
 NewRenewFlag ProfitCenterName ProfitCenterGroup ProfitCenterDistribution SalesRegionName AgtMegaRegIonName AgtName UWName UWOfcName CompanyName ProgramName ProductType LOB
 Segment PropertySegmentGroup IndustryGrouping SmallMiddle System PolicySource PropertyClassCodeDescription RiskType
 BuildingLimit ContentsLimit BusinessIncomeExposure BuildingAndIBLimit ContentsAndIBLimit TIV PropertyPremium ISO360Valuation PriorTermBuildingLimit OrdinanceOrLawTotalLimit BI_Value
@@ -79,13 +81,18 @@ def check_schema(raw: pd.DataFrame) -> dict:
                 notes.append(f"{k} read from {hit} (rollup naming).")
     if missing:
         raise EdwSchemaError("The file is missing column(s): " + ", ".join(missing) +
-                             ". Without them TIV or the map would be wrong, so nothing is shown. Is it the full Property EDW extract?")
-    if "TIV" in cols:
+                             ". Without them TIV or the map would be wrong, so nothing is shown. Load the full Property EDW extract or the CPP rollup.")
+    layout = "full" if vc["BuildingLimit"] == "BuildingLimit" else "condensed"
+    building = [vc["BuildingLimit"]]
+    if layout == "condensed" and "OtherCoverageLimit" in cols:
+        building.append("OtherCoverageLimit")                # the rollup's building = BuildingAndIBLimit + OtherCoverageLimit, as the RMS transformation uses
+        notes.append("Building value = BuildingAndIBLimit + OtherCoverageLimit (the rollup's definition, as in the RMS files).")
+    if layout == "full" and "TIV" in cols:
         t = sum(_num(raw, vc[k]).fillna(0) for k in vc)
         diff = (pd.to_numeric(raw["TIV"], errors="coerce").fillna(0) - t).abs() > 1
         if diff.any():
             notes.append(f"The EDW TIV column differs from Building + Contents + BI on {int(diff.sum()):,} row(s); the dashboard uses the sum of the parts.")
-    return {"missing": [], "value_cols": vc, "notes": notes}
+    return {"missing": [], "value_cols": vc, "notes": notes, "layout": layout, "building_cols": building}
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -224,6 +231,44 @@ def _band(values, edges, labels, unknown="Unknown") -> pd.Categorical:
     return pd.Categorical.from_codes(idx, categories=labels, ordered=True)
 
 
+_DATE_FORMATS = ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%d-%b-%Y", "%Y%m%d")
+
+
+def _dates(s: pd.Series) -> pd.Series:
+    """Dates however the file holds them: Excel dates, ISO text, or dd/mm/yyyy (the rollup) or mm/dd/yyyy text. For text, the format that reads
+    the most cells wins, so 05/12/2026 is read the way the file was written rather than guessed."""
+    if pd.api.types.is_datetime64_any_dtype(s):
+        return pd.to_datetime(s)
+    v = s.astype("object")
+    is_text = v.map(lambda x: isinstance(x, str)).to_numpy()
+    out = pd.to_datetime(v.where(~is_text), errors="coerce")
+    if is_text.any():
+        t = pd.Series(v[is_text].astype(str).str.strip(), index=v.index[is_text])
+        best = None
+        for fmt in _DATE_FORMATS:
+            p_ = pd.to_datetime(t, format=fmt, errors="coerce")
+            if best is None or p_.notna().sum() > best.notna().sum():
+                best = p_
+        out[is_text] = best
+    return out
+
+
+def report_date_from_name(name: str):
+    """A date in a file name: 20261214, 2026-12-14, 2026_12, 202612, 'Dec 2026' ... -> Timestamp (month-only dates -> last day of the month), or None."""
+    import re as _re
+    n = str(name)
+    m = _re.search(r"(20\d{2})[-_ ]?(0[1-9]|1[0-2])[-_ ]?(0[1-9]|[12]\d|3[01])(?!\d)", n)
+    if m:
+        return pd.Timestamp(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    m = _re.search(r"(20\d{2})[-_ ]?(0[1-9]|1[0-2])(?!\d)", n)
+    if m:
+        return pd.Timestamp(int(m.group(1)), int(m.group(2)), 1) + pd.offsets.MonthEnd(0)
+    m = _re.search(r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-_ ]?(20\d{2})", n, _re.I)
+    if m:
+        return pd.Timestamp(f"1 {m.group(1)} {m.group(2)}") + pd.offsets.MonthEnd(0)
+    return None
+
+
 def _parse_miles(s: pd.Series) -> pd.Series:
     """'39 miles', '0.4 mi', '12 km', 12 -> miles."""
     t = _str(s).str.lower().str.replace(",", "", regex=False)
@@ -290,6 +335,10 @@ HAZARDS = {  # key -> (label, source column, kind)
 HZ_STATUS = ["Scored", "Missing", "Not scored in this state", "Not supplied in this file"]
 
 DEFINITIONS = [
+    ("Layouts", "Two layouts load: the full EDW extract (all 233 columns) and the condensed CPP rollup (about 45 columns). In the rollup, building = BuildingAndIBLimit + OtherCoverageLimit and "
+                "contents = ContentsAndIBLimit, as in the RMS files; new / renewal comes from the 2-digit term at the end of the policy number; dates are read as dd/mm/yyyy. "
+                "Checks and hazards that need a column the rollup does not have are shown as 'not in this file', never as passed or failed."),
+    ("Report date", "The ReportDate column; if the file has none, a date in its file name (20261214, 2026-12, Dec 2026)."),
     ("Grain", "One row per building: PolicyNumber + LocationNum + BuildingNum. 'Locations' on the dashboard counts these rows; 'Sites' counts distinct policy + location."),
     ("TIV", "BuildingLimit + ContentsLimit + BusinessIncomeExposure. The EDW TIV column equals this on every row of the sample; if it ever differs the Data page says so."),
     ("Premium", "PropertyPremium, summed over rows. PolicyPremium is the whole policy across all lines and repeats on every row, so it is never added up."),
@@ -475,17 +524,24 @@ def prepare(raw: pd.DataFrame, report_date=None, progress=None) -> pd.DataFrame:
                      ("Segment", "Segment"), ("Segment group", "PropertySegmentGroup"), ("Industry", "IndustryGrouping"), ("Size", "SmallMiddle"),
                      ("System", "System"), ("Source", "PolicySource"), ("Occupancy", "PropertyClassCodeDescription"), ("Risk type", "RiskType")):
         d[lab] = _cat(txt(col))
-    nr = _str(txt("NewRenewFlag")).str.strip().str.title()
-    d["Business"] = _cat(nr.where(nr.isin(["New", "Renewal"]), "Unknown"), ["New", "Renewal", "Unknown"])
-    rd = pd.to_datetime(report_date) if report_date is not None else pd.to_datetime(txt("ReportDate", None), errors="coerce").max()
+    if "NewRenewFlag" in raw.columns:
+        nr = _str(txt("NewRenewFlag")).str.strip().str.title()
+        nr = nr.where(nr.isin(["New", "Renewal"]), "Unknown")
+    else:                                                    # the rollup has no flag: the 2-digit term at the end of the policy number (00 = new)
+        term = pd.to_numeric(d["Policy"].str[-2:].where(d["Policy"].str[-2:].str.fullmatch(r"\d{2}")), errors="coerce")
+        nr = pd.Series(np.where(term.isna(), "Unknown", np.where(term == 0, "New", "Renewal")), index=raw.index)
+    d["Business"] = _cat(nr, ["New", "Renewal", "Unknown"])
+    rd = pd.to_datetime(report_date) if report_date is not None else (_dates(raw["ReportDate"]).max() if "ReportDate" in raw.columns else pd.NaT)
     d.attrs["report_date"] = None if pd.isna(rd) else pd.Timestamp(rd)
-    eff, exp = pd.to_datetime(txt("PolicyEffDate", None), errors="coerce"), pd.to_datetime(txt("PolicyExpDate", None), errors="coerce")
+    d.attrs["report_date_source"] = "given" if report_date is not None else ("ReportDate column" if not pd.isna(rd) else "")
+    d.attrs["layout"] = sch["layout"]
+    eff, exp = _dates(txt("PolicyEffDate", None)), _dates(txt("PolicyExpDate", None))
     d["Effective"], d["Expiry"] = eff, exp
     d["Expiry month"] = _cat(exp.dt.strftime("%Y-%m"))
 
     # ---- values ----------------------------------------------------------------------------------------------------------
     step("Values and valuation", 0.15)
-    d["Building"] = num(vc["BuildingLimit"]).fillna(0)
+    d["Building"] = sum(num(c).fillna(0) for c in sch["building_cols"])
     d["Contents"] = num(vc["ContentsLimit"]).fillna(0)
     d["BI"] = num(vc["BusinessIncomeExposure"]).fillna(0)
     d["TIV"] = d["Building"] + d["Contents"] + d["BI"]
@@ -615,8 +671,14 @@ def prepare(raw: pd.DataFrame, report_date=None, progress=None) -> pd.DataFrame:
     step("Data quality checks", 0.88)
     raw_flags = {"stories_group_mangled": _excel_mangled(_txt(raw, "NumberOfStoriesGrouping", None)) | _excel_mangled(_txt(raw, "BuildingAreaGrouping", None)) |
                                           _excel_mangled(_txt(raw, "YearBuiltGrouping", None)) | _excel_mangled(_txt(raw, "TIVBand", None))}
+    not_checked = []
     for r in DQ_RULES:
-        d[r.col] = np.asarray(r.fn(d, raw, raw_flags), dtype=bool)
+        if any(c not in raw.columns for c in r.needs):
+            d[r.col] = np.zeros(len(d), dtype=bool)
+            not_checked.append(r.id)
+        else:
+            d[r.col] = np.asarray(r.fn(d, raw, raw_flags), dtype=bool)
+    d.attrs["dq_not_checked"] = not_checked
     w = np.zeros(len(d))
     for r in DQ_RULES:
         w += d[r.col].to_numpy() * SEV_WEIGHT[r.severity]
@@ -644,6 +706,7 @@ class Rule:
     title: str
     why: str
     fn: object
+    needs: tuple = ()           # EDW columns the check reads: when the file does not have them the check is 'not in the file', not a failure
 
     @property
     def col(self):
@@ -659,32 +722,32 @@ DQ_RULES = [
     # location - these move a location in the cat model
     Rule("G01", "Location", "Critical", "No usable coordinates", "Missing, 0,0 or out of range. The location cannot be mapped, accumulated or given a distance to coast.", lambda d, r, f: ~d["Has coords"].to_numpy()),
     Rule("G02", "Location", "Critical", "Coordinates outside the risk state", "Outside the state's bounding box - usually a flipped sign, swapped latitude / longitude or a wrong-state geocode.", lambda d, r, f: d["Outside state"].to_numpy()),
-    Rule("G03", "Location", "Major", "Area-level geocode (ZIP / city centroid)", "Hazard and accumulation are worked out at a centroid, not at the building. Coastal and wildfire scores can be badly wrong.", lambda d, r, f: (d["Geocode"].astype(str) == "Area (ZIP / city)").to_numpy()),
-    Rule("G04", "Location", "Minor", "No geocode match code", "Precision unknown.", lambda d, r, f: (d["Geocode"].astype(str) == "No match code").to_numpy()),
+    Rule("G03", "Location", "Major", "Area-level geocode (ZIP / city centroid)", "Hazard and accumulation are worked out at a centroid, not at the building. Coastal and wildfire scores can be badly wrong.", lambda d, r, f: (d["Geocode"].astype(str) == "Area (ZIP / city)").to_numpy(), needs=('GeoCode',)),
+    Rule("G04", "Location", "Minor", "No geocode match code", "Precision unknown.", lambda d, r, f: (d["Geocode"].astype(str) == "No match code").to_numpy(), needs=('GeoCode',)),
     Rule("G05", "Location", "Major", "Point shared by 5+ different sites", "Several separate sites at exactly the same point - typically a centroid pile-up that creates a false accumulation.", lambda d, r, f: (d["Sites at point"] >= 5).to_numpy()),
     # values
     Rule("V01", "Values", "Critical", "No TIV", "Building, contents and BI are all zero or blank.", lambda d, r, f: (d["TIV"] <= 0).to_numpy()),
-    Rule("V02", "Values", "Major", "Insurance to value under 60%", "Building limit well below the ISO360 replacement cost - underinsurance that understates the modelled loss.", lambda d, r, f: (d["ITV"] < 0.6).to_numpy()),
-    Rule("V03", "Values", "Minor", "Insurance to value over 150%", "Building limit far above the ISO360 replacement cost - an over-stated value or a wrong valuation.", lambda d, r, f: (d["ITV"] > 1.5).to_numpy()),
-    Rule("V04", "Values", "Minor", "No ISO360 valuation", "ISO360Valuation is -1, 0 or blank on a row with a building limit, so insurance to value cannot be checked.", lambda d, r, f: (d["Building"] > 0).to_numpy() & d["ISO360"].isna().to_numpy()),
-    Rule("V05", "Values", "Major", "Building value per sq ft implausible", "Under $20 or over $2,000 per sq ft: the floor area or the building limit is wrong.", lambda d, r, f: ((d["Value per sq ft"] < 20) | (d["Value per sq ft"] > 2000)).to_numpy()),
-    Rule("V06", "Values", "Major", "Ordinance or law limit over 1.5x TIV", "Almost always a percentage written as an amount (e.g. 100x the TIV).", lambda d, r, f: ((d["OrdLaw"] > 1.5 * d["TIV"]) & (d["TIV"] > 0)).to_numpy()),
-    Rule("V07", "Values", "Minor", "Placeholder value", "BI value of exactly 1, or ISO360 of 1 - a placeholder, not a value.", lambda d, r, f: ((d["BI value"] == 1) | (_num(r, "ISO360Valuation") == 1)).to_numpy()),
-    Rule("V08", "Values", "Minor", "Rate outside 0.01-5 per $100", "Premium per $100 TIV is implausible - premium or TIV is wrong (or the row is a minimum premium).", lambda d, r, f: ((d["TIV"] > 0) & ((d["Premium"] / d["TIV"] * 100 < 0.01) | (d["Premium"] / d["TIV"] * 100 > 5))).to_numpy()),
+    Rule("V02", "Values", "Major", "Insurance to value under 60%", "Building limit well below the ISO360 replacement cost - underinsurance that understates the modelled loss.", lambda d, r, f: (d["ITV"] < 0.6).to_numpy(), needs=('ISO360Valuation',)),
+    Rule("V03", "Values", "Minor", "Insurance to value over 150%", "Building limit far above the ISO360 replacement cost - an over-stated value or a wrong valuation.", lambda d, r, f: (d["ITV"] > 1.5).to_numpy(), needs=('ISO360Valuation',)),
+    Rule("V04", "Values", "Minor", "No ISO360 valuation", "ISO360Valuation is -1, 0 or blank on a row with a building limit, so insurance to value cannot be checked.", lambda d, r, f: (d["Building"] > 0).to_numpy() & d["ISO360"].isna().to_numpy(), needs=('ISO360Valuation',)),
+    Rule("V05", "Values", "Major", "Building value per sq ft implausible", "Under $20 or over $2,000 per sq ft: the floor area or the building limit is wrong.", lambda d, r, f: ((d["Value per sq ft"] < 20) | (d["Value per sq ft"] > 2000)).to_numpy(), needs=('BuildingArea',)),
+    Rule("V06", "Values", "Major", "Ordinance or law limit over 1.5x TIV", "Almost always a percentage written as an amount (e.g. 100x the TIV).", lambda d, r, f: ((d["OrdLaw"] > 1.5 * d["TIV"]) & (d["TIV"] > 0)).to_numpy(), needs=('OrdinanceOrLawTotalLimit',)),
+    Rule("V07", "Values", "Minor", "Placeholder value", "BI value of exactly 1, or ISO360 of 1 - a placeholder, not a value.", lambda d, r, f: ((d["BI value"] == 1) | (_num(r, "ISO360Valuation") == 1)).to_numpy(), needs=('BI_Value',)),
+    Rule("V08", "Values", "Minor", "Rate outside 0.01-5 per $100", "Premium per $100 TIV is implausible - premium or TIV is wrong (or the row is a minimum premium).", lambda d, r, f: ((d["TIV"] > 0) & ((d["Premium"] / d["TIV"] * 100 < 0.01) | (d["Premium"] / d["TIV"] * 100 > 5))).to_numpy(), needs=('PropertyPremium',)),
     # building characteristics
-    Rule("C01", "Building", "Major", "Construction unknown", "No construction class - the cat model falls back to an unknown vulnerability curve.", lambda d, r, f: (d["Construction"].astype(str) == "Unknown").to_numpy()),
-    Rule("C02", "Building", "Major", "Year built unknown or impossible", "Blank, 0, before 1700 or in the future.", lambda d, r, f: d["YearBuilt"].isna().to_numpy()),
-    Rule("C03", "Building", "Minor", "Number of stories unknown", "Blank, 0 or over 120.", lambda d, r, f: d["Stories n"].isna().to_numpy()),
-    Rule("C04", "Building", "Minor", "Floor area unknown", "Blank or 0.", lambda d, r, f: d["Area"].isna().to_numpy() & (d["Building"] > 0).to_numpy()),
-    Rule("C05", "Building", "Minor", "Sprinkler status unknown", "Sprinklered is blank.", lambda d, r, f: (d["Sprinklered"].astype(str) == "Unknown").to_numpy()),
-    Rule("C06", "Building", "Minor", "Occupancy unknown", "No class code description.", lambda d, r, f: (d["Occupancy"].astype(str) == "Unknown").to_numpy()),
-    Rule("C07", "Building", "Minor", "Floor area under 100 sq ft per storey", "Area / stories is implausibly small.", lambda d, r, f: ((d["Area"] / d["Stories n"]) < 100).to_numpy()),
-    Rule("C08", "Building", "Minor", "Roof updated before the building was built", "YearRoofingUpdated is earlier than YearBuilt.", lambda d, r, f: (_num(r, "YearRoofingUpdated") < d["YearBuilt"]).to_numpy()),
+    Rule("C01", "Building", "Major", "Construction unknown", "No construction class - the cat model falls back to an unknown vulnerability curve.", lambda d, r, f: (d["Construction"].astype(str) == "Unknown").to_numpy(), needs=('ConstructionDescription',)),
+    Rule("C02", "Building", "Major", "Year built unknown or impossible", "Blank, 0, before 1700 or in the future.", lambda d, r, f: d["YearBuilt"].isna().to_numpy(), needs=('YearBuilt',)),
+    Rule("C03", "Building", "Minor", "Number of stories unknown", "Blank, 0 or over 120.", lambda d, r, f: d["Stories n"].isna().to_numpy(), needs=('NumberOfStories',)),
+    Rule("C04", "Building", "Minor", "Floor area unknown", "Blank or 0.", lambda d, r, f: d["Area"].isna().to_numpy() & (d["Building"] > 0).to_numpy(), needs=('BuildingArea',)),
+    Rule("C05", "Building", "Minor", "Sprinkler status unknown", "Sprinklered is blank.", lambda d, r, f: (d["Sprinklered"].astype(str) == "Unknown").to_numpy(), needs=('Sprinklered',)),
+    Rule("C06", "Building", "Minor", "Occupancy unknown", "No class code description.", lambda d, r, f: (d["Occupancy"].astype(str) == "Unknown").to_numpy(), needs=('PropertyClassCodeDescription',)),
+    Rule("C07", "Building", "Minor", "Floor area under 100 sq ft per storey", "Area / stories is implausibly small.", lambda d, r, f: ((d["Area"] / d["Stories n"]) < 100).to_numpy(), needs=('BuildingArea', 'NumberOfStories')),
+    Rule("C08", "Building", "Minor", "Roof updated before the building was built", "YearRoofingUpdated is earlier than YearBuilt.", lambda d, r, f: (_num(r, "YearRoofingUpdated") < d["YearBuilt"]).to_numpy(), needs=('YearRoofingUpdated', 'YearBuilt')),
     # records
     Rule("R01", "Record", "Critical", "Policy + location + building repeated", "The same building appears twice: TIV is double counted.", _dup_keys),
-    Rule("R02", "Record", "Major", "Expiry not after inception", "Policy dates are missing or the wrong way round.", lambda d, r, f: (d["Effective"].isna() | d["Expiry"].isna() | (d["Expiry"] <= d["Effective"])).to_numpy()),
+    Rule("R02", "Record", "Major", "Expiry not after inception", "Policy dates are missing or the wrong way round.", lambda d, r, f: (d["Effective"].isna() | d["Expiry"].isna() | (d["Expiry"] <= d["Effective"])).to_numpy(), needs=('PolicyEffDate', 'PolicyExpDate')),
     Rule("R03", "Record", "Minor", "Band text turned into a date by Excel", "A grouping column (e.g. stories '5-10') holds a date - the file has been through Excel.", lambda d, r, f: f["stories_group_mangled"]),
-    Rule("R04", "Record", "Minor", "Policy expired at the report date", "In the extract but expired before ReportDate.", lambda d, r, f: (d["Expiry"] < (d.attrs.get("report_date") or pd.Timestamp.max)).to_numpy()),
+    Rule("R04", "Record", "Minor", "Policy expired at the report date", "In the extract but expired before ReportDate.", lambda d, r, f: (d["Expiry"] < (d.attrs.get("report_date") or pd.Timestamp.max)).to_numpy(), needs=('PolicyExpDate',)),
 ]
 RULE_BY_ID = {r.id: r for r in DQ_RULES}
 
@@ -692,13 +755,15 @@ RULE_BY_ID = {r.id: r for r in DQ_RULES}
 def dq_summary(d: pd.DataFrame) -> pd.DataFrame:
     """One row per rule: rows, % of rows, TIV affected, % of TIV, policies."""
     tot, n = float(d["TIV"].sum()) or 1.0, max(len(d), 1)
+    skip = set(d.attrs.get("dq_not_checked", []))
     rows = []
     for r in DQ_RULES:
         m = d[r.col].to_numpy()
         k = int(m.sum())
         tv = float(d.loc[m, "TIV"].sum())
         rows.append({"ID": r.id, "Area": r.area, "Severity": r.severity, "Check": r.title, "Rows": k, "% of rows": k / n * 100, "TIV affected": tv,
-                     "% of TIV": tv / tot * 100, "Policies": int(d.loc[m, "Policy"].nunique()), "Why it matters": r.why})
+                     "% of TIV": tv / tot * 100, "Policies": int(d.loc[m, "Policy"].nunique()),
+                     "Status": "Not in this file" if r.id in skip else ("Fails" if k else "Passes"), "Why it matters": r.why})
     out = pd.DataFrame(rows)
     out["_s"] = out["Severity"].map({s: i for i, s in enumerate(SEV_ORDER)})
     return out.sort_values(["_s", "TIV affected"], ascending=[True, False]).drop(columns="_s").reset_index(drop=True)

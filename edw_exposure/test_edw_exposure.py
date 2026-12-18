@@ -187,3 +187,50 @@ def test_fast_excel_reader_matches_pandas(raw):
     assert abs(a["TIV"].sum() - b["TIV"].sum()) < 1
     assert (a["DQ score"].to_numpy() == b["DQ score"].to_numpy()).all()
     assert len(fast.columns) < len(raw.columns)
+
+
+# ---- the condensed CPP rollup -----------------------------------------------------------------------------------------
+ROLLUP_PRIOR = os.environ.get("EDW_ROLLUP_PRIOR", "rollup_prior_20261114.csv")
+
+
+@pytest.fixture(scope="module")
+def rollup_prior():
+    if not Path(ROLLUP_PRIOR).exists():
+        pytest.skip("condensed rollup file not found")
+    raw = ex.read_edw(Path(ROLLUP_PRIOR).read_bytes(), ROLLUP_PRIOR)
+    return ex.prepare(raw, report_date=ex.report_date_from_name(ROLLUP_PRIOR))
+
+
+def test_rollup_loads_like_the_full_extract(rollup_prior, prior):
+    assert rollup_prior.attrs["layout"] == "condensed" and prior.attrs["layout"] == "full"
+    assert abs(rollup_prior["TIV"].sum() - prior["TIV"].sum()) < 1           # same book, same TIV
+    assert rollup_prior["Effective"].notna().all()                          # dd/mm/yyyy text read as dates
+    assert (rollup_prior["Business"].astype(str) != "Unknown").all()        # new / renewal from the policy term
+    assert rollup_prior.attrs["report_date"] == pd.Timestamp(2026, 11, 14)
+
+
+def test_rollup_checks_not_in_file_are_not_failures(rollup_prior):
+    s = ex.dq_summary(rollup_prior).set_index("ID")
+    for rid in ("G03", "V02", "V04", "C05"):                                 # GeoCode, ISO360, Sprinklered are not in the rollup
+        assert s.at[rid, "Status"] == "Not in this file" and s.at[rid, "Rows"] == 0
+    assert s.at["G01", "Status"] == "Fails"                                 # what the rollup can show is still checked
+
+
+def test_compare_full_against_condensed(rollup_prior, prior, big):
+    a = ex.compare_totals(prior, big)
+    b = ex.compare_totals(rollup_prior, big)
+    for k in ("base_tiv", "new_tiv", "lapsed_tiv", "up_tiv", "down_tiv", "new_n", "lapsed_n"):
+        assert abs(a[k] - b[k]) < 1, k
+
+
+def test_report_date_from_name():
+    assert ex.report_date_from_name("rollup_20261214.csv") == pd.Timestamp(2026, 12, 14)
+    assert ex.report_date_from_name("EDW 2026-11.xlsx") == pd.Timestamp(2026, 11, 30)
+    assert ex.report_date_from_name("CPP Rollup Dec 2026.xlsx") == pd.Timestamp(2026, 12, 31)
+    assert ex.report_date_from_name("extract.xlsx") is None
+
+
+def test_dates_read_as_written():
+    s = pd.Series(["05/12/2026", "13/01/2026", ""])
+    got = ex._dates(s)
+    assert got.iloc[0] == pd.Timestamp(2026, 12, 5) and got.iloc[1] == pd.Timestamp(2026, 1, 13) and pd.isna(got.iloc[2])
