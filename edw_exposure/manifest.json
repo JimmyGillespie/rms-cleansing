@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "locale": "en_US.UTF-8",
+  "metadata": {
+    "appmode": "python-streamlit",
+    "entrypoint": "edw_exposure_app.py"
+  },
+  "python": {
+    "version": "3.11.9",
+    "package_manager": {
+      "name": "pip",
+      "version": "25.3",
+      "package_file": "requirements.txt"
+    }
+  },
+  "files": {
+    "edw_exposure_app.py": {
+      "checksum": "99dbf498658e9d23437a8de0de0ea269"
+    },
+    "edw_exposure.py": {
+      "checksum": "e1bb40267307288dfbb30aa628bb4476"
+    },
+    "edw_geo.npz": {
+      "checksum": "980214c20b91ca15182c299d536a37bc"
+    },
+    "requirements.txt": {
+      "checksum": "05b4d02e016de9a4f2fe09ccf02314ab"
+    },
+    ".streamlit/config.toml": {
+      "checksum": "54f83e2e261de343a06faf1880c39fa9"
+    }
+  },
+  "environment": {
+    "image": "amtprdacrk8s01.azurecr.io/content-pro-krb-r4.3.1-p3.11.9-q1.5.57-ubuntu2204:posit-connect-pkg-resources-fix.latest"
+  }
+}
