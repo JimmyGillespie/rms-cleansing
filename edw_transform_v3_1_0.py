@@ -21,6 +21,7 @@ YEARBUILT is a DATE (01/01/yyyy), as in the script - never a bare year. A year t
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 import warnings
@@ -28,7 +29,7 @@ import warnings
 import numpy as np
 import pandas as pd
 
-EDW_VERSION = "1.1.0"
+EDW_VERSION = "1.2.0"
 EDW_DATE = "2026-12-18"
 
 CHANGES = [
@@ -104,7 +105,8 @@ FIRE_TO_QUAKE_MAP = {f"FR{s}": f"EQ{s}" for s in (
     "CV1DCUR", "CV2DCUR", "CV3DCUR", "CV9DCUR", "SITEDCUR", "CV1LCUR", "CV2LCUR", "CV3LCUR", "CV9LCUR", "COMBINEDDED", "COMBINEDDCUR")}
 DATE_FORMATS = {"%Y-%m-%d": "yyyy-mm-dd (as the script writes today)", "%d/%m/%Y": "dd/mm/yyyy (UK)", "%m/%d/%Y": "mm/dd/yyyy (US)"}
 UNKNOWN_YEAR_CHOICES = {"blank": "Left blank (as the script writes today)", "9999": "31/12/9999 written as a date"}
-DEFAULT_OPTIONS = {"quarter": "", "date_format": "%Y-%m-%d", "unknown_year": "blank"}
+FILE_FORMATS = {"txt": "Tab-delimited .txt (as the script writes today)", "csv": "Comma-separated .csv"}
+DEFAULT_OPTIONS = {"quarter": "", "date_format": "%Y-%m-%d", "unknown_year": "blank", "file_format": "txt"}
 OCC_SCHEMES = ["ATC"]
 _PATTERN = r"[^\w\s]"
 _EQSL_OFF = [1, 2, 40, 41, 42, 43]
@@ -534,15 +536,100 @@ def format_dates(df: pd.DataFrame, date_format="%Y-%m-%d", unknown_year="blank")
     return out
 
 
+def _sep(options) -> str:
+    return "," if (options or {}).get("file_format", "txt") == "csv" else "\t"
+
+
 def to_rms_bytes(df: pd.DataFrame, options: dict | None = None) -> bytes:
-    """Tab-delimited RMS file (what the script wrote with to_csv(sep='\\t', index=False))."""
+    """RMS file: tab-delimited .txt (what the script wrote with to_csv(sep='\\t', index=False)) or comma-separated .csv
+    (fields holding a comma or a quote are quoted, as RMS expects)."""
     o = {**DEFAULT_OPTIONS, **(options or {})}
-    return format_dates(df, o["date_format"], o["unknown_year"]).to_csv(index=False, sep="\t").encode("utf-8")
+    return format_dates(df, o["date_format"], o["unknown_year"]).to_csv(index=False, sep=_sep(o)).encode("utf-8")
 
 
-def file_names(quarter: str) -> dict:
+def file_names(quarter: str, file_format: str = "txt") -> dict:
     q = (quarter or "").strip() or "EDW"
-    return {"loc": f"LOC_EDW_{q}.txt", "acc": f"ACC_EDW_{q}.txt"}
+    ext = "csv" if file_format == "csv" else "txt"
+    return {"loc": f"LOC_EDW_{q}.{ext}", "acc": f"ACC_EDW_{q}.{ext}", "summary": f"SUMMARY_EDW_{q}.{ext}",
+            "mime": "text/csv" if ext == "csv" else "text/plain"}
+
+
+def export_summary(res: dict, raw_used: pd.DataFrame, loc_bytes: bytes, acc_bytes: bytes, quarter: str = "", options: dict | None = None,
+                   source_name: str = "", deleted_rows: int = 0, deleted_tiv: float = 0.0, app_version: str = "") -> pd.DataFrame:
+    """The one-page summary that travels with the LOC and ACC files: report date, row counts, TIV by peril, premium, date ranges,
+    reconciliation status and checksums. One row per item (Section, Item, Value) so it reads in Excel and in a text editor."""
+    o = {**DEFAULT_OPTIONS, **(options or {})}
+    loc, acc, n = res["loc"], res["acc"], res["rows"]
+    main = loc.iloc[:n]
+    acc_tag = acc["USERDEF3"].astype(str)
+    loc_id = loc["ACCNTNUM"].astype(str)
+    rows = []
+
+    def add(section, item, value):
+        rows.append({"Section": section, "Item": item, "Value": value})
+
+    rd = pd.to_datetime(raw_used["ReportDate"], errors="coerce").max() if "ReportDate" in raw_used.columns else pd.NaT
+    names = file_names(quarter, o["file_format"])
+    add("Extract", "Quarter", quarter or "")
+    add("Extract", "Report date", "" if pd.isna(rd) else rd.strftime("%Y-%m-%d"))
+    add("Extract", "EDW file", source_name)
+    add("Extract", "Created", pd.Timestamp.now().strftime("%Y-%m-%d %H:%M"))
+    add("Extract", "Engine", f"edw_transform {EDW_VERSION} ({EDW_DATE})" + (f", app {app_version}" if app_version else ""))
+    add("Files", "Format", FILE_FORMATS.get(o["file_format"], o["file_format"]))
+    add("Files", "Dates written as", DATE_FORMATS.get(o["date_format"], o["date_format"]))
+    for kind, b in (("loc", loc_bytes), ("acc", acc_bytes)):
+        add("Files", f"{kind.upper()} file", names[kind])
+        add("Files", f"{kind.upper()} size (bytes)", len(b))
+        add("Files", f"{kind.upper()} MD5", hashlib.md5(b).hexdigest())
+
+    add("Rows", "EDW rows used", n)
+    add("Rows", "EDW rows deleted before the run", int(deleted_rows))
+    add("Rows", "Policies", int(res["policies"]))
+    add("Rows", "LOC rows (main)", n)
+    add("Rows", "LOC rows (_SS storm surge)", int(loc_id.str.endswith("_SS").sum()))
+    add("Rows", "LOC rows (_FF fire following)", int(loc_id.str.endswith("_FF").sum()))
+    add("Rows", "LOC rows (total)", len(loc))
+    add("Rows", "ACC rows (main)", int((acc_tag == "main").sum()))
+    add("Rows", "ACC rows (SS)", int((acc_tag == "SS").sum()))
+    add("Rows", "ACC rows (FF)", int((acc_tag == "FF").sum()))
+    add("Rows", "ACC rows (total)", len(acc))
+    for p in PERILS:
+        add("Rows", f"ACC policy lines: {PERIL_NAMES[p]}", int(((acc_tag == "main") & (acc["POLICYTYPE"] == PERIL_SETTINGS[p]["POLICYTYPE"])).sum()))
+
+    tiv = (_f(raw_used["BuildingAndIBLimit"]) + _f(raw_used["ContentsAndIBLimit"]) + _f(raw_used["OtherCoverageLimit"]) + _f(raw_used["BusinessIncomeExposure"])).sum()
+    add("TIV", "EDW TIV (building + contents + other + BI)", round(float(tiv), 2))
+    add("TIV", "TIV of rows deleted before the run", round(float(deleted_tiv), 2))
+    for p in PERILS:
+        v = sum(_f(main[f"{p}CV{k}VAL"]).fillna(0).sum() for k in "123")
+        add("TIV", f"LOC {PERIL_NAMES[p]} ({p}) TIV, main rows", round(float(v), 2))
+    ss_rows, ff_rows = loc[loc_id.str.endswith("_SS")], loc[loc_id.str.endswith("_FF")]
+    add("TIV", "LOC _SS windstorm TIV", round(float(sum(_f(ss_rows[f"WSCV{k}VAL"]).fillna(0).sum() for k in "123")), 2))
+    add("TIV", "LOC _FF earthquake TIV", round(float(sum(_f(ff_rows[f"EQCV{k}VAL"]).fillna(0).sum() for k in "123")), 2))
+
+    prem = raw_used.groupby("PolicyNumber")["PropertyPremium"].sum()
+    add("Premium", "EDW premium as received", round(float(prem.sum()), 2))
+    add("Premium", "EDW premium, policy totals made positive (BLANPREAMT)", round(float(prem.abs().sum()), 2))
+
+    inc, exp = pd.to_datetime(main["INCEPTDATE"], errors="coerce"), pd.to_datetime(main["EXPIREDATE"], errors="coerce")
+    add("Dates", "Earliest inception", "" if inc.isna().all() else inc.min().strftime("%Y-%m-%d"))
+    add("Dates", "Latest inception", "" if inc.isna().all() else inc.max().strftime("%Y-%m-%d"))
+    add("Dates", "Earliest expiry", "" if exp.isna().all() else exp.min().strftime("%Y-%m-%d"))
+    add("Dates", "Latest expiry", "" if exp.isna().all() else exp.max().strftime("%Y-%m-%d"))
+    add("Dates", "Rows with no inception or expiry date", int((inc.isna() | exp.isna()).sum()))
+
+    rec, chk = res["recon"], res["checks"]
+    add("Checks", "Reconciliation measures OK", int((rec["Status"] == "OK").sum()))
+    add("Checks", "Reconciliation measures to look at", int((rec["Status"] == "CHECK").sum()))
+    add("Checks", "Critical checks failing", int((chk["Status"] == "FAIL").sum()))
+    add("Checks", "Warnings", int((chk["Status"] == "WARN").sum()))
+    add("Checks", "Unmapped occupancy descriptions", len(res["unmapped_occ"]))
+    add("Checks", "Unmapped construction descriptions", len(res["unmapped_con"]))
+    return pd.DataFrame(rows)
+
+
+def summary_bytes(summary: pd.DataFrame, options: dict | None = None) -> bytes:
+    """The summary in the same format as the RMS files (tab-delimited .txt or .csv)."""
+    return summary.to_csv(index=False, sep=_sep(options)).encode("utf-8")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -666,18 +753,34 @@ def build_checks(raw, src, e, loc, acc, unmapped_occ, unmapped_con, ok_year, yb)
 # ----------------------------------------------------------------------------------------------------------------------
 # quarterly QA tables (the edw_quarterly_checks.py workbook), built from the exported files
 # ----------------------------------------------------------------------------------------------------------------------
+def _sniff_sep(data: bytes) -> str:
+    head = data[:4096].decode("utf-8-sig", errors="ignore").split("\n", 1)[0]
+    return "\t" if head.count("\t") >= head.count(",") else ","
+
+
 def _read_tab(data: bytes, usecols=None):
-    return pd.read_csv(io.BytesIO(data), sep="\t", dtype=str, keep_default_na=False, usecols=usecols, encoding="utf-8-sig", low_memory=False)
+    return pd.read_csv(io.BytesIO(data), sep=_sniff_sep(data), dtype=str, keep_default_na=False, usecols=usecols, encoding="utf-8-sig", low_memory=False)
 
 
 def _numeric(s):
     return pd.to_numeric(s.replace("", pd.NA), errors="coerce")
 
 
+def _dates_any(s: pd.Series) -> pd.Series:
+    """Dates written in any of the export formats (yyyy-mm-dd, dd/mm/yyyy, mm/dd/yyyy): the format that reads the most cells wins,
+    so 05/12/2026 is read the way the file was written rather than guessed."""
+    best = None
+    for fmt in DATE_FORMATS:
+        d = pd.to_datetime(s.replace("", pd.NA), format=fmt, errors="coerce")
+        if best is None or d.notna().sum() > best.notna().sum():
+            best = d
+    return best
+
+
 def qa_tables(acc_bytes: bytes, loc_bytes: bytes, quarter: str = "") -> dict:
     """The sheets of edw_quarterly_checks.py as DataFrames, in order."""
     acc = _read_tab(acc_bytes, ["ACCNTNUM", "USERDEF1", "USERDEF3", "BLANPREAMT", "PARTOF", "POLICYTYPE"])
-    head = pd.read_csv(io.BytesIO(loc_bytes), sep="\t", nrows=0, encoding="utf-8-sig").columns.tolist()
+    head = pd.read_csv(io.BytesIO(loc_bytes), sep=_sniff_sep(loc_bytes), nrows=0, encoding="utf-8-sig").columns.tolist()
     peril_cols = [c for c in head if re.fullmatch(r"([A-Za-z]{2})CV(\d+)VAL", c)]
     base = ["ACCNTNUM", "STATECODE", "INCEPTDATE", "EXPIREDATE", "BLDGSCHEME", "BLDGCLASS", "OCCSCHEME", "OCCTYPE"]
     loc = _read_tab(loc_bytes, base + peril_cols)
@@ -714,7 +817,7 @@ def qa_tables(acc_bytes: bytes, loc_bytes: bytes, quarter: str = "") -> dict:
     state = dl.groupby("STATECODE", dropna=False)[perils].sum().reset_index().sort_values("STATECODE")
     dm = dl.loc[~dl.ACCNTNUM.str.upper().str.endswith(("_SS", "_FF"), na=False)].copy()
     account = dm.groupby("ACCNTNUM", dropna=False)[perils].sum().reset_index().sort_values("ACCNTNUM")
-    inc, exp = pd.to_datetime(dl.INCEPTDATE, errors="coerce"), pd.to_datetime(dl.EXPIREDATE, errors="coerce")
+    inc, exp = _dates_any(dl.INCEPTDATE), _dates_any(dl.EXPIREDATE)
     dates = pd.DataFrame({"INCEPTDATE": pd.Series(sorted(inc.dropna().unique())), "EXPIREDATE": pd.Series(sorted(exp.dropna().unique()))})
     fr = "FR" if "FR" in dm else perils[0]
     bldg = dm.groupby(["BLDGSCHEME", "BLDGCLASS"], dropna=False).agg(Location_Count=("ACCNTNUM", "size"), FR_Sum=(fr, "sum")).reset_index().sort_values(["BLDGSCHEME", "BLDGCLASS"])
