@@ -11,7 +11,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import edw_exposure as ex
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))       # the repository root, where edw_exposure.py sits
+import edw_exposure as ex  # noqa: E402
 
 SAMPLE = os.environ.get("EDW_SAMPLE", "Example_Property_EDW.xlsx")
 SYNTH = os.environ.get("EDW_SYNTH", "edw_synth.parquet")

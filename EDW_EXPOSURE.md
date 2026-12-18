@@ -1,34 +1,20 @@
-# EDW Exposure Dashboard
+# Property exposure (the Exposure page)
 
 Exposure management dashboard for the **full** Property EDW extract (all 233 columns, one row per building, ~130k rows).
 Streamlit front end, with all the calculations in a separate engine that has no Streamlit code and can be tested on its own.
 
+It is the **Exposure** page of the RMS Cleansing app (`app.py`). It can also run on its own for development: `streamlit run edw_exposure_ui.py`.
+
 | File | What it is |
 |---|---|
-| `edw_exposure_app.py` | The Streamlit app (entry point): Overview, Map, Accumulation, Hazards, Data quality, UW actions, Compare, Explore, Definitions |
-| `edw_exposure.py` | The engine: reading, `prepare()`, 25 data-quality checks, distance to coast, accumulation, H3 hexagons, summaries |
-| `static/` | Barlow fonts (woff2, SIL OFL) used by the theme |
-| `edw_geo.npz` | Natural Earth 1:10m ocean coastline (densified to ~0.75 km) and US state bounding boxes, 1.7 MB |
-| `test_edw_exposure.py` | pytest suite (22 tests) |
-| `make_synthetic_edw.py` | Builds a realistic full-schema test file with known, recorded data problems |
-| `make_prior_month.py` | Builds a "last month" file from it with known movements (new, lapsed, renewals, FL up, IL down, re-geocodes), to test Compare |
-| `make_geo.py` | Rebuilds `edw_geo.npz` from Natural Earth GeoJSON |
-| `make_manifest.py` | Rebuilds `manifest.json` for Posit Connect (run it after any change) |
+| `edw_exposure_ui.py` | The Streamlit pages: Overview, Map, Hazards, Accumulation, Compare, Data quality, UW actions, Explore, Definitions. `run(embedded=True)` draws them inside app.py |
+| `edw_exposure.py` | The engine: reading, `prepare()`, data-quality checks, distance to coast, accumulation, H3 hexagons, comparison. No Streamlit code |
+| `edw_geo.npz` | Natural Earth 1:10m ocean coastline and US state bounding boxes (1.7 MB) |
+| `static/` | Barlow fonts (woff2, SIL OFL) |
+| `tests/test_edw_exposure.py` | pytest suite |
+| `tools/make_synthetic_edw.py`, `tools/make_prior_month.py`, `tools/make_geo.py` | Synthetic test files and the geo asset |
 
-## Run it
-
-```
-pip install -r requirements.txt
-streamlit run edw_exposure_app.py
-```
-
-Load the extract in the sidebar. Excel, CSV and Parquet all work.
-If you can export CSV or Parquet straight from SQL Server, do that: a 130k-row, 116 MB `.xlsx` takes about 30 s to read with calamine (several minutes with openpyxl), while Parquet takes under a second.
-After the first load, the prepared file is cached in memory, and also in `STORE_DIR` if you set it, so the next load is instant.
-
-On Posit Connect, deploy this folder (`edw_exposure/`) as its own content item; it has its own `manifest.json`. Variables (optional):
-- `EDW_PATH`: a file to load on start, so nobody has to upload it.
-- `STORE_DIR`: a folder that survives restarts, used for the cache.
+The file loaded on **AmTrust EDW** opens in Exposure with one click (**Use the file loaded on the AmTrust EDW page**), and any other extract can be loaded there too.
 
 ## Loading speed
 

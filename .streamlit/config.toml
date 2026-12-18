@@ -2,7 +2,8 @@
 gatherUsageStats = false
 
 [server]
-maxUploadSize = 300
+maxUploadSize = 400
+enableStaticServing = true
 
 [client]
 toolbarMode = "viewer"

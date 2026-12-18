@@ -13,7 +13,9 @@ import json
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FILES = [".streamlit/config.toml", "app.py", "requirements.txt", "edw_transform_v3_1_0.py", "edw_dashboard_v3_1_0.py"]   # the EDW page needs both modules on the server
+FILES = [".streamlit/config.toml", "app.py", "requirements.txt", "edw_transform_v3_1_0.py", "edw_dashboard_v3_1_0.py",   # the EDW page needs both modules
+         "edw_exposure.py", "edw_exposure_ui.py", "edw_geo.npz"] + sorted(                                                    # the Exposure page
+    "static/" + p.name for p in (HERE / "static").glob("*") if p.is_file())                                                  # its fonts
 IMAGE = "amtprdacrk8s01.azurecr.io/content-pro-krb-r4.3.1-p3.11.9-q1.5.57-ubuntu2204:posit-connect-pkg-resources-fix.latest"
 
 missing = [f for f in FILES if not (HERE / f).exists()]

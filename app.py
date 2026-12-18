@@ -48,14 +48,25 @@ try:
     DASH_IMPORT_ERROR = ""
 except Exception as _dash_err:                 # pragma: no cover
     dash_mod, DASH_IMPORT_ERROR = None, f"{type(_dash_err).__name__}: {_dash_err}"
+try:                                             # the Property exposure dashboard (edw_exposure.py + edw_exposure_ui.py): page "Exposure"
+    import edw_exposure_ui as xui
+    XUI_IMPORT_ERROR = ""
+except Exception as _xui_err:                    # pragma: no cover
+    xui, XUI_IMPORT_ERROR = None, f"{type(_xui_err).__name__}: {_xui_err}"
 
 # ----------------------------------------------------------------------------------------------------------------------
 # Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
 # The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
 # ----------------------------------------------------------------------------------------------------------------------
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.3.0"
 APP_DATE = "2026-12-18"
 CHANGELOG = [
+    ("3.3.0", "2026-12-18", [
+        "New page: Exposure - the Property exposure dashboard is now part of this app (one app, one deployment). Overview, Map (Uber H3 hexagons), Hazards, Accumulation, "
+        "Compare (month on month), Data quality, UW actions, Explore and Definitions, for the full EDW extract or the condensed CPP rollup.",
+        "The file loaded on AmTrust EDW can be opened in Exposure with one click; AmTrust EDW > Dashboard now points there.",
+        "Every extract opened in Exposure is kept in STORE_DIR, so earlier months can be compared after a restart.",
+    ]),
     ("3.2.0", "2026-12-18", [
         "AmTrust EDW > Export: choose the file format in step 1 - tab-delimited .txt (as the script writes today) or comma-separated .csv. The LOC, ACC and summary files, the RMS package and the quarterly QA workbook all follow the choice.",
         "New summary file with the LOC and ACC files (SUMMARY_EDW_<quarter>.txt / .csv, also in the RMS package and as a Summary sheet in the reconciliation workbook): quarter, report date, EDW file, "
@@ -5364,13 +5375,13 @@ def header():
 
 def nav():
     ss = st.session_state
-    cols = st.columns([3, 3, 3, 3, 2.6, 2.2, 2.6, 2])
+    cols = st.columns([3, 3, 3, 3, 2.6, 2.3, 2.1, 2.6, 2])
     have = ss.raw is not None
     for i, p in enumerate(PAGES):
         with cols[i]:
             st.button(f"{i + 1}  {PAGE_LABELS[p]}", key=f"nav_{p}", type="primary" if ss.page == p else "secondary", disabled=(i > 0 and not have),
                       on_click=goto, args=(p,), **STRETCH)
-    for j, p in enumerate(("EDW", "Rules", "Instructions", "Library")):
+    for j, p in enumerate(("EDW", "Exposure", "Rules", "Instructions", "Library")):
         with cols[4 + j]:
             st.button("AmTrust EDW" if p == "EDW" else p, key=f"nav_{p}", type="primary" if ss.page == p else "secondary", on_click=goto, args=(p,), **STRETCH)
     st.write("")
@@ -8629,15 +8640,31 @@ def _edw_dashboard():
 
 
 def _edw_tab_dashboard():
-    if dash_mod is None:
-        st.error(f"The dashboard module could not be loaded ({DASH_IMPORT_ERROR}). Put edw_dashboard_v3_1_0.py next to app.py and redeploy.")
+    banner("The exposure dashboard is now the <b>Exposure</b> page: map with H3 hexagons, hazards, accumulation, data quality, underwriting actions and month-on-month comparison, "
+           "for this rollup or the full EDW extract.", "info")
+    if st.button("Open this file in Exposure", type="primary", key="edw_to_xui", disabled=st.session_state.get("edw_raw") is None):
+        st.session_state.page = "Exposure"
+        st.rerun()
+    if st.session_state.get("edw_raw") is None:
+        st.markdown('<p class="note">Load the EDW rollup in step 1 first, or open Exposure and load any extract there.</p>', unsafe_allow_html=True)
+
+
+def _xui_edw_source():
+    """The rollup loaded on AmTrust EDW (minus rows deleted on Review & fix), for the Exposure page."""
+    ss = st.session_state
+    if ss.get("edw_raw") is None:
+        return None
+    ex_rows = _edw_excl()
+    sig = f"edw-{ss.get('edw_sig', '')}-{hashlib.md5(json.dumps(sorted(ex_rows), default=str).encode()).hexdigest()[:8]}"
+    return ss.get("edw_name", "EDW rollup"), _edw_raw_used(), sig
+
+
+def page_exposure():
+    st.markdown("##### Property exposure")
+    if xui is None:
+        st.error(f"The exposure dashboard could not be loaded ({XUI_IMPORT_ERROR}). Put edw_exposure.py, edw_exposure_ui.py and edw_geo.npz next to app.py and redeploy.")
         return
-    url = os.environ.get("EXPOSURE_APP_URL", "")
-    banner("Month-on-month comparison, H3 hexagons, accumulation, hazards and data-quality checks are in the separate <b>Property exposure</b> dashboard"
-           + (f' - <a href="{url}" target="_blank">open it</a>.' if url else " (the edw_exposure folder; set EXPOSURE_APP_URL on this app to link to it here)."), "info")
-    st.markdown('<p class="note">The exposure picture of the file you loaded: the map, the profile of the buildings, the mix of the book, the perils and terms, the renewal pipeline and the concentrations. '
-                'TIV = building and other + contents + business income, as in the transformation. It uses the file as loaded - no lookups needed.</p>', unsafe_allow_html=True)
-    _edw_dashboard()
+    xui.run(embedded=True, edw_source=_xui_edw_source())
 
 
 # ---- the page -----------------------------------------------------------------------------------------------------------------
@@ -8668,11 +8695,11 @@ def main():
     nav()
     ss = st.session_state
     page = ss.page
-    if page not in ("Upload", "Library", "Instructions", "Rules", "EDW") and ss.raw is None:
+    if page not in ("Upload", "Library", "Instructions", "Rules", "EDW", "Exposure") and ss.raw is None:
         page = "Upload"
     try:
         {"Upload": page_upload, "Review": page_review, "Check": page_check, "Export": page_export,
-         "Rules": page_rules, "Instructions": page_instructions, "Library": page_library, "EDW": page_edw}[page]()
+         "Rules": page_rules, "Instructions": page_instructions, "Library": page_library, "EDW": page_edw, "Exposure": page_exposure}[page]()
     except st.errors.StreamlitAPIException:
         raise
     except Exception as e:  # keep the app usable and show something actionable
