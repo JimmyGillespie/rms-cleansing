@@ -53,9 +53,16 @@ except Exception as _dash_err:                 # pragma: no cover
 # Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
 # The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
 # ----------------------------------------------------------------------------------------------------------------------
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 APP_DATE = "2026-12-18"
 CHANGELOG = [
+    ("3.2.0", "2026-12-18", [
+        "AmTrust EDW > Export: choose the file format in step 1 - tab-delimited .txt (as the script writes today) or comma-separated .csv. The LOC, ACC and summary files, the RMS package and the quarterly QA workbook all follow the choice.",
+        "New summary file with the LOC and ACC files (SUMMARY_EDW_<quarter>.txt / .csv, also in the RMS package and as a Summary sheet in the reconciliation workbook): quarter, report date, EDW file, "
+        "rows used and deleted, policies, LOC and ACC row counts (main, _SS, _FF), ACC policy lines by peril, EDW TIV and LOC TIV by peril, premium, inception and expiry date ranges, reconciliation and check counts, "
+        "and each file's size and MD5 checksum, so what was loaded into RMS can be proved later.",
+        "Quarterly QA workbook: dates written as dd/mm/yyyy or mm/dd/yyyy are now read the way they were written (05/12/2026 was read as 12 May when the files used dd/mm/yyyy).",
+    ]),
     ("3.1.0", "2026-12-18", [
         "AmTrust EDW > Dashboard: the loaded EDW rollup as an exposure dashboard, with no lookups needed. A map of every located location (3D equal-area hexagons, a heat map, or one point per location coloured by profit centre, product, new / renewal ...), "
         "then the profile of the buildings (year built, stories, floor area, roof age, location size, construction, occupancy, deductible), the mix of the book (profit centre x product, term, company, state, region), "
@@ -4036,7 +4043,7 @@ def sheet_from_df(name, df, numeric_cols=(), header="header", widths=None, freez
     cols = list(df.columns)
     hs = STYLE.get(header, 1)
     numeric_cols = set(numeric_cols)
-    is_text = [df[c].dtype == object or str(df[c].dtype).startswith("string") for c in cols]
+    is_text = [df[c].dtype == object or pd.api.types.is_string_dtype(df[c].dtype) for c in cols]     # pandas 3 text columns are 'str', not 'string'
     prefix = [f'<c r="{col_letter(j)}' for j in range(len(cols))]
     w = dict(widths or {})
     for j, c in enumerate(cols):
@@ -7702,6 +7709,8 @@ def _edw_tab_load():
         st.markdown("**File settings**")
         ss.setdefault("edw_quarter", "")
         st.text_input("Quarter for the file names", key="edw_quarter", help="LOC_EDW_<quarter>.txt and ACC_EDW_<quarter>.txt, as the script names them. Taken from the rollup date (20261001 gives 2026 09).")
+        st.selectbox("File format", list(edw_mod.FILE_FORMATS), key="edw_filefmt", format_func=lambda x: edw_mod.FILE_FORMATS[x],
+                     help="The LOC, ACC and summary files. RMS imports either; the script writes tab-delimited .txt.")
         st.selectbox("Dates in the files", list(edw_mod.DATE_FORMATS), key="edw_datefmt", format_func=lambda x: edw_mod.DATE_FORMATS[x],
                      help="INCEPTDATE, EXPIREDATE and YEARBUILT are all dates. The script writes yyyy-mm-dd.")
         st.selectbox("Unknown year built", list(edw_mod.UNKNOWN_YEAR_CHOICES), key="edw_unkyear", format_func=lambda x: edw_mod.UNKNOWN_YEAR_CHOICES[x],
@@ -8072,11 +8081,16 @@ def _edw_tab_recon():
 
 # ---- tab 6: export ------------------------------------------------------------------------------------------------------------
 def _edw_export_files(res, opts, quarter):
-    names = edw_mod.file_names(quarter)
-    return {"names": names, "loc": edw_mod.to_rms_bytes(res["loc"], opts), "acc": edw_mod.to_rms_bytes(res["acc"], opts)}
+    ss = st.session_state
+    names = edw_mod.file_names(quarter, opts.get("file_format", "txt"))
+    loc, acc = edw_mod.to_rms_bytes(res["loc"], opts), edw_mod.to_rms_bytes(res["acc"], opts)
+    raw, ex = ss.edw_raw, _edw_excl()
+    summary = edw_mod.export_summary(res, _edw_raw_used(), loc, acc, quarter, opts, source_name=ss.get("edw_name", ""), deleted_rows=len(ex),
+                                     deleted_tiv=float(_edw_tiv(raw.loc[list(ex)]).sum()) if ex else 0.0, app_version=APP_VERSION)
+    return {"names": names, "loc": loc, "acc": acc, "summary_df": summary, "summary": edw_mod.summary_bytes(summary, opts)}
 
 
-def _edw_recon_workbook(res, quarter) -> bytes:
+def _edw_recon_workbook(res, quarter, summary=None) -> bytes:
     ss = st.session_state
     raw, ex = ss.edw_raw, _edw_excl()
     rec = _edw_fmt_recon(res["recon"])
@@ -8086,7 +8100,8 @@ def _edw_recon_workbook(res, quarter) -> bytes:
                          ["Occupancies skipped (codes left blank)", "; ".join(sorted(ss.get("edw_skip_occ", set()))) or "none"],
                          ["EDW locations used", f"{res['rows']:,}"], ["EDW policies used", f"{res['policies']:,}"], ["LOC rows", f"{len(res['loc']):,}"], ["ACC rows", f"{len(res['acc']):,}"]] +
                         [[k, f"{v:,} rows"] for k, v in res["lookup_counts"].items()] + [["Lookup note", n_] for n_ in res["lookup_notes"]], columns=["Item", "Value"])
-    sheets = [sheet_from_df("Info", info, widths={0: 36, 1: 70}, autofilter=False), sheet_from_df("Reconciliation", rec, widths={0: 34, 1: 56, 2: 18, 3: 18, 4: 16, 5: 10, 6: 90}),
+    sheets = ([sheet_from_df("Summary", summary.astype({"Value": str}), widths={0: 12, 1: 56, 2: 44}, autofilter=False)] if summary is not None else []) + [
+              sheet_from_df("Info", info, widths={0: 36, 1: 70}, autofilter=False), sheet_from_df("Reconciliation", rec, widths={0: 34, 1: 56, 2: 18, 3: 18, 4: 16, 5: 10, 6: 90}),
               sheet_from_df("Checks", res["checks"], widths={0: 8, 1: 10, 2: 40, 3: 9, 4: 8, 5: 40, 6: 100})]
     if len(res["unmapped_occ"]):
         sheets.append(sheet_from_df("Unmapped occupancy", res["unmapped_occ"], widths={0: 70}))
@@ -8126,7 +8141,7 @@ def _edw_tab_export():
         st.markdown('<p class="note">Run the transformation in step 1.</p>', unsafe_allow_html=True)
         return
     quarter = ss.get("edw_quarter", "")
-    opts = {"date_format": ss.get("edw_datefmt", "%Y-%m-%d"), "unknown_year": ss.get("edw_unkyear", "blank")}
+    opts = {"date_format": ss.get("edw_datefmt", "%Y-%m-%d"), "unknown_year": ss.get("edw_unkyear", "blank"), "file_format": ss.get("edw_filefmt", "txt")}
     k = _edw_counts(res)
     ok_to_go = True
     if _edw_stale():
@@ -8141,7 +8156,9 @@ def _edw_tab_export():
     ex = _edw_excl()
     if ex:
         st.markdown(f'<p class="note"><b>{len(ex):,} row(s) deleted</b> on Review &amp; fix are not in these files. They are listed on the Deleted rows sheet of the reconciliation workbook.</p>', unsafe_allow_html=True)
-    st.markdown(f"Files will be named **{edw_mod.file_names(quarter)['loc']}** and **{edw_mod.file_names(quarter)['acc']}** (tab-delimited), dates as **{edw_mod.DATE_FORMATS[opts['date_format']]}**, unknown year built **{edw_mod.UNKNOWN_YEAR_CHOICES[opts['unknown_year']].lower()}**. Change these in step 1.")
+    fn = edw_mod.file_names(quarter, opts["file_format"])
+    st.markdown(f"Files will be named **{fn['loc']}**, **{fn['acc']}** and **{fn['summary']}** ({'comma-separated' if opts['file_format'] == 'csv' else 'tab-delimited'}), "
+                f"dates as **{edw_mod.DATE_FORMATS[opts['date_format']]}**, unknown year built **{edw_mod.UNKNOWN_YEAR_CHOICES[opts['unknown_year']].lower()}**. Change these in step 1.")
     key = (ss.get("edw_res_key"), json.dumps(opts, sort_keys=True), quarter)
     E = ss.get("edw_export") or {}
     if E.get("key") != key:
@@ -8151,15 +8168,18 @@ def _edw_tab_export():
         if st.button("Prepare the RMS files", type="primary", disabled=not ok_to_go, key="edw_prep"):
             with st.spinner(f"Writing {len(res['loc']):,} LOC and {len(res['acc']):,} ACC rows..."):
                 E["files"] = _edw_export_files(res, opts, quarter)
-                E["recon"] = _edw_recon_workbook(res, quarter)
-                pkg = {E["files"]["names"]["loc"]: E["files"]["loc"], E["files"]["names"]["acc"]: E["files"]["acc"], f"EDW_Reconciliation_{quarter or 'EDW'}.xlsx": E["recon"]}
+                E["recon"] = _edw_recon_workbook(res, quarter, E["files"]["summary_df"])
+                N = E["files"]["names"]
+                pkg = {N["loc"]: E["files"]["loc"], N["acc"]: E["files"]["acc"], N["summary"]: E["files"]["summary"], f"EDW_Reconciliation_{quarter or 'EDW'}.xlsx": E["recon"]}
                 E["zip"] = make_zip(pkg)
             st.rerun()
         return
     F = E["files"]
-    d1, d2, d3, d4 = st.columns(4)
-    d1.download_button("LOC file", F["loc"], F["names"]["loc"], "text/plain", type="primary", on_click=_edw_log, args=("LOC", key + ("loc",)))
-    d2.download_button("ACC file", F["acc"], F["names"]["acc"], "text/plain", type="primary", on_click=_edw_log, args=("ACC", key + ("acc",)))
+    mime = F["names"]["mime"]
+    d1, d2, d5, d3, d4 = st.columns(5)
+    d1.download_button("LOC file", F["loc"], F["names"]["loc"], mime, type="primary", on_click=_edw_log, args=("LOC", key + ("loc",)))
+    d2.download_button("ACC file", F["acc"], F["names"]["acc"], mime, type="primary", on_click=_edw_log, args=("ACC", key + ("acc",)))
+    d5.download_button("Summary file", F["summary"], F["names"]["summary"], mime, type="primary")
     d3.download_button("RMS package (.zip)", E["zip"], f"EDW_RMS_package_{quarter or 'EDW'}.zip", "application/zip", on_click=_edw_log, args=("package", key + ("zip",)))
     d4.download_button("Reconciliation (.xlsx)", E["recon"], f"EDW_Reconciliation_{quarter or 'EDW'}.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     st.markdown("**Quarterly QA workbook** (the edw_quarterly_checks.py report: ACC summary, policy types, perils by state and account, dates, building and occupancy classes, file checks)")
@@ -8170,7 +8190,9 @@ def _edw_tab_export():
             st.rerun()
     else:
         st.download_button("Download the QA workbook (.xlsx)", E["qa"], f"EDW_Cleansing_QA_{(quarter or 'EDW').replace(' ', '-')}.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    t1, t2 = st.tabs(["LOC preview", "ACC preview"])
+    t0, t1, t2 = st.tabs(["Summary", "LOC preview", "ACC preview"])
+    with t0:
+        show_df(F["summary_df"].astype({"Value": str}))
     with t1:
         show_df(edw_mod.format_dates(res["loc"].head(200), opts["date_format"], opts["unknown_year"]))
     with t2:

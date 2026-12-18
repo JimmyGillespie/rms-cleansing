@@ -4,7 +4,7 @@ Nothing to install - it only uses what comes with Python.
 
     py make_manifest.py
 
-Run it in the folder that holds app.py. Re-run it every time you change app.py,
+Run it in the folder that holds app.py. Re-run it every time you change app.py, the edw_*.py modules,
 requirements.txt or .streamlit/config.toml (the manifest stores a fingerprint of each file),
 then paste the new manifest.json into GitHub over the old one.
 """
@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FILES = [".streamlit/config.toml", "app.py", "requirements.txt"]
+FILES = [".streamlit/config.toml", "app.py", "requirements.txt", "edw_transform_v3_1_0.py", "edw_dashboard_v3_1_0.py"]   # the EDW page needs both modules on the server
 IMAGE = "amtprdacrk8s01.azurecr.io/content-pro-krb-r4.3.1-p3.11.9-q1.5.57-ubuntu2204:posit-connect-pkg-resources-fix.latest"
 
 missing = [f for f in FILES if not (HERE / f).exists()]
