@@ -38,13 +38,30 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+try:                                           # the AmTrust EDW engine lives next to this file; the SOV pages work without it
+    import edw_transform as edw_mod
+    EDW_IMPORT_ERROR = ""
+except Exception as _edw_err:                  # pragma: no cover
+    edw_mod, EDW_IMPORT_ERROR = None, f"{type(_edw_err).__name__}: {_edw_err}"
+
 # ----------------------------------------------------------------------------------------------------------------------
 # Version control - keep APP_VERSION and CHANGELOG up to date with every change (newest first).
 # The Instructions page, the review workbook, the export history and CHANGELOG.md are all fed from here.
 # ----------------------------------------------------------------------------------------------------------------------
-APP_VERSION = "2.9.0"
-APP_DATE = "2026-12-03"
+APP_VERSION = "3.0.0"
+APP_DATE = "2026-12-18"
 CHANGELOG = [
+    ("3.0.0", "2026-12-18", [
+        "New page: AmTrust EDW. The quarterly EDW rollup goes in and RMS LOC and ACC files come out - the whole of EDW_Data_Cleansing.py (earthquake, windstorm, tornado, flood, fire, terrorism, the lookups, the _SS storm-surge and _FF fire-following copies and DESIGNCODE) as a new engine, edw_transform.py, "
+        "which sits next to app.py. The SOV pages, accounts and rules are untouched.",
+        "Checked against the script: on the July 2026 rollup (141,673 locations, 77,871 policies) the LOC (287,901 rows) and the ACC (340,538 rows) are byte-for-byte identical to what EDW_Data_Cleansing.py writes. YEARBUILT is a date (01/01/yyyy), as in the script - not a four-digit year.",
+        "Lookups: loc_file_lookups.xlsx and acc_file_lookups.xlsx are loaded once on the Lookups tab and kept in the store (the network drive is not visible from Posit Connect). A key that is repeated with different answers stops the run - it would multiply exposure rows.",
+        "Unmapped occupancies are no longer an error half way through: they are listed with their locations and TIV, get a suggested code, and you save a code for each; the lookup picks them up and the run repeats. The merged loc_file_lookups.xlsx can be downloaded to keep Excel as the master.",
+        "Checks on the EDW itself (policy number, dates, duplicate account + location numbers, unmapped construction / product type / company, Y/N flags, % deductibles, year built, coordinates, zero TIV, negative premium, stories and floor area caps, split policy lines) with the EDW rows behind each one.",
+        "Reconciliation worked out from the EDW file independently of the transformation: locations, policies, TIV by peril, policy lines by peril, the SS and FF copies, premium (repeated on each peril line, as in the script) and integrity. Written to an Excel workbook with the checks.",
+        "The edw_quarterly_checks.py report is built in (the QA workbook button) - no extra package needed.",
+        "Fixes in the engine, none of which changes a clean file: bad dates, blank names and the like are reported instead of crashing; the stories and floor-area caps use a proper .loc (the chained form stops working in pandas 3); the ACC grouping keeps policies whose name, line of business or company is blank.",
+    ]),
     ("2.9.0", "2026-12-03", [
         "Fix all at once. Every issue on Check & fix has 'Fix all N affected rows at once': set a value, clear it, trim it, keep the first N characters or cut a ZIP to 5 digits - on EVERY affected row, not only the first 300 shown in the table. "
         "Above the list, 'Fix everything at once' shows every one-click fix with a tick box and applies the ticked ones together, and 'Accept all open warnings' accepts the rest in one go.",
@@ -5328,15 +5345,15 @@ def header():
 
 def nav():
     ss = st.session_state
-    cols = st.columns([3, 3, 3, 3, 2.4, 2.6, 2])
+    cols = st.columns([3, 3, 3, 3, 2.6, 2.2, 2.6, 2])
     have = ss.raw is not None
     for i, p in enumerate(PAGES):
         with cols[i]:
             st.button(f"{i + 1}  {PAGE_LABELS[p]}", key=f"nav_{p}", type="primary" if ss.page == p else "secondary", disabled=(i > 0 and not have),
                       on_click=goto, args=(p,), **STRETCH)
-    for j, p in enumerate(("Rules", "Instructions", "Library")):
+    for j, p in enumerate(("EDW", "Rules", "Instructions", "Library")):
         with cols[4 + j]:
-            st.button(p, key=f"nav_{p}", type="primary" if ss.page == p else "secondary", on_click=goto, args=(p,), **STRETCH)
+            st.button("AmTrust EDW" if p == "EDW" else p, key=f"nav_{p}", type="primary" if ss.page == p else "secondary", on_click=goto, args=(p,), **STRETCH)
     st.write("")
 
 
@@ -7202,7 +7219,7 @@ def page_rules():
 def page_instructions():
     ss = st.session_state
     st.markdown("##### Instructions")
-    tabs = st.tabs(["Quick start", "The pages", "How rules work", "Fixing issues", "Every check", "Every assumption", "FAQ", "Version history"])
+    tabs = st.tabs(["Quick start", "The pages", "How rules work", "Fixing issues", "Every check", "Every assumption", "FAQ", "Version history", "AmTrust EDW"])
     with tabs[0]:
         st.markdown("""
 **RMS Cleansing turns a raw SOV (statement of values) into the two files RMS needs - a location file (LOC) and an account file (ACC) - and records exactly how, so the same files can be made again.**
@@ -7360,6 +7377,22 @@ Your SOV, corrections and accepted warnings are only in this browser session; th
         c = ss.lib.counts()
         st.markdown(f'<p class="note">Library: {ss.lib.file} &nbsp;·&nbsp; {len(profiles())} accounts, {c["col_map"]:,} column mappings, {c["con"]:,} construction and {c["occ"]:,} occupancy descriptions, {c["history"]:,} exports logged.</p>', unsafe_allow_html=True)
 
+    with tabs[8]:
+        st.markdown("""
+**AmTrust EDW** turns the quarterly EDW rollup (the *CPP Rollup* CSV) into the RMS LOC and ACC files. It is the EDW_Data_Cleansing.py script, kept rule for rule, with the lookups held in the app and the result reconciled back to the EDW. It is separate from the SOV flow.
+1. **Lookups (once).** Load `loc_file_lookups.xlsx` and `acc_file_lookups.xlsx`. They are kept in the store and used for every run until you replace them.
+2. **Load & transform.** Drop in the rollup CSV, check the quarter used in the file names, press *Transform* (about 30 seconds).
+3. **Review & fix.** Any occupancy description with no code is listed with its locations and TIV and a suggested code. Give each a code and save: it is added to the lookup and the run repeats. The checks below show the EDW rows behind every issue.
+4. **Reconcile.** Locations, policies, TIV by peril, policy lines by peril, the storm-surge (_SS) and fire-following (_FF) copies, premium and integrity, each worked out from the EDW file itself.
+5. **Export.** *Prepare the RMS files*, then download the LOC, the ACC, the ZIP package, the reconciliation workbook and (on request) the quarterly QA workbook.
+**What the files contain.** Tab-delimited `LOC_EDW_<quarter>.txt` and `ACC_EDW_<quarter>.txt`, named as the script names them. **YEARBUILT is a date (01/01/yyyy)**, not a four-digit year; where the EDW has no usable year it is left blank, as the script does (or write 31/12/9999 if you prefer). Dates are yyyy-mm-dd as the script writes them, or dd/mm/yyyy or mm/dd/yyyy if you choose.
+**Why might the export be blocked?** An occupancy description with no code. Give it a code on Review. You can still export with those locations left blank by ticking the box on Export.
+**What should I look at first?** Check E04 (the same account and location number twice - RMS rejects it) and the policy-line differences on Reconcile (a policy split into two lines because its locations differ in name, dates, office, line of business, company or profit centre).
+**Premium.** Each peril line of a policy carries the whole policy premium, as in the script. Add up the ACC and you get several times the EDW premium (about 3.5 times on the July 2026 rollup); the Reconcile tab shows both figures.
+**Lookups on the network drive.** Posit Connect cannot see the drive. After you add occupancy codes in the app, download the merged `loc_file_lookups.xlsx` on the Lookups tab and put it back on the drive so Excel stays the master.
+**Does it change the numbers?** No. On the July 2026 rollup the LOC and ACC are byte-for-byte identical to the script's own output.
+""")
+
 
 # ---- Library ----------------------------------------------------------------------------------------------------------
 def page_library():
@@ -7430,6 +7463,447 @@ def page_library():
             st.rerun()
 
 
+# ---- AmTrust EDW rollup -> RMS LOC and ACC -------------------------------------------------------------------------------
+#   The engine is edw_transform.py (the EDW_Data_Cleansing.py script, kept rule for rule and checked against it byte for byte).
+#   This page: Load -> Lookups -> Review & fix -> Reconcile -> Export.   Lookup workbooks live in STORE_DIR/edw_lookups, so they survive restarts.
+EDW_LOC_LK, EDW_ACC_LK = "loc_file_lookups.xlsx", "acc_file_lookups.xlsx"
+
+
+def _edw_dir() -> Path:
+    p = st.session_state.lib.dir / "edw_lookups"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _edw_overlay() -> list:
+    f = _edw_dir() / "occupancy_additions.json"
+    try:
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+    except Exception:
+        return []
+
+
+def _edw_save_overlay(items: list):
+    f = _edw_dir() / "occupancy_additions.json"
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, f)
+
+
+def _edw_lookups():
+    """-> (lookups, error text). Cached on the fingerprint of both workbooks and the occupancy codes added in the app."""
+    ss = st.session_state
+    fl, fa = _edw_dir() / EDW_LOC_LK, _edw_dir() / EDW_ACC_LK
+    if not (fl.exists() and fa.exists()):
+        return None, "Load the two lookup workbooks on the Lookups tab first."
+    lb, ab, ov = fl.read_bytes(), fa.read_bytes(), _edw_overlay()
+    key = (_sha(lb), _sha(ab), json.dumps(ov, sort_keys=True))
+    c = ss.get("edw_lk_cache")
+    if c and c[0] == key:
+        return c[1], None
+    try:
+        lk = edw_mod.load_lookups(lb, ab, ov)
+    except edw_mod.EdwError as e:
+        return None, str(e)
+    except Exception as e:
+        return None, f"Could not read the lookup workbooks: {e}"
+    ss["edw_lk_cache"] = (key, lk)
+    return lk, None
+
+
+def _edw_quarter_from_name(name: str) -> str:
+    """20261001 AmTrust Property ... -> '2026 09' (the quarter that ended the day before the rollup date, as the script's rollup_quarter)."""
+    m = re.match(r"\s*(\d{4})(\d{2})(\d{2})", name or "")
+    if not m:
+        return ""
+    try:
+        d = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))) - dt.timedelta(days=1)
+    except ValueError:
+        return ""
+    return f"{d.year} {d.month:02d}"
+
+
+def _edw_load_file(up):
+    ss = st.session_state
+    data = up.getvalue()
+    sig = _sha(data)
+    if ss.get("edw_sig") == sig:
+        return
+    try:
+        raw = pd.read_csv(io.BytesIO(data), encoding="utf-8-sig")
+    except Exception as e:
+        flash(f"Could not read that file as a CSV: {e}", "warn")
+        return
+    miss = [c for c in edw_mod.REQUIRED_EDW_COLUMNS if c not in raw.columns]
+    ss.update(edw_raw=raw, edw_name=up.name, edw_sig=sig, edw_res=None, edw_res_key=None, edw_export={}, edw_missing=miss, edw_quarter=_edw_quarter_from_name(up.name))
+    if miss:
+        flash("That file is missing EDW column(s): " + ", ".join(miss) + ". Is it the CPP Rollup export?", "warn")
+    else:
+        flash(f"Loaded {up.name}: {len(raw):,} rows, {raw['PolicyNumber'].nunique():,} policies.")
+    st.rerun()
+
+
+def _edw_run_key(lk) -> str:
+    ss = st.session_state
+    return hashlib.md5(json.dumps([ss.get("edw_sig"), ss.get("edw_lk_cache", [None])[0]], default=str).encode()).hexdigest()
+
+
+def _edw_run():
+    """Run the transformation now (about 30 seconds for a quarter's rollup)."""
+    ss = st.session_state
+    lk, err = _edw_lookups()
+    if err:
+        flash(err, "warn")
+        return
+    bar = st.progress(0.0, text="Starting...")
+    try:
+        res = edw_mod.transform_edw(ss.edw_raw, lk, {"quarter": ss.get("edw_quarter", "")}, progress=lambda m, f=None: bar.progress(min(float(f or 0), 1.0), text=m))
+    except edw_mod.EdwError as e:
+        bar.empty()
+        flash(str(e), "warn")
+        return
+    bar.empty()
+    ss.edw_res, ss.edw_res_key, ss.edw_export = res, _edw_run_key(lk), {}
+    flash(f"Transformed {res['rows']:,} locations in {res['policies']:,} policies into {len(res['loc']):,} LOC and {len(res['acc']):,} ACC rows.")
+
+
+def _edw_fmt_recon(rec: pd.DataFrame) -> pd.DataFrame:
+    d = rec.copy()
+    for c in ("EDW", "RMS files", "Difference"):
+        d[c] = [(f"{v:,.2f}" if f == "num2" else f"{v:,.0f}") for v, f in zip(d[c], d["fmt"])]
+    return d.drop(columns="fmt")
+
+
+def _edw_suggest(desc: str, lk: dict):
+    """A starting point for an unmapped occupancy: the ATC code the SOV engine would pick, and the AIR code the lookup already pairs with that ATC code."""
+    try:
+        code, src, conf = CodeBook("occ", st.session_state.lib, {}, "0").resolve(desc)
+        if conf < 75 or not str(code).isdigit():
+            return None, None, conf
+        occ = lk["loc_usertxt2"]
+        same = occ.loc[occ["OCCTYPE"] == int(code), "AIROccupancyCode"].dropna()
+        return int(code), (int(same.mode().iloc[0]) if len(same) else None), conf
+    except Exception:
+        return None, None, 0
+
+
+def _edw_merged_lookup_bytes() -> bytes:
+    """The stored loc_file_lookups.xlsx with the occupancy codes added in the app appended to loc_usertxt2 - to keep Excel as the master copy."""
+    from openpyxl import load_workbook
+    wb = load_workbook(io.BytesIO((_edw_dir() / EDW_LOC_LK).read_bytes()))
+    ws = wb["loc_usertxt2"]
+    have = {str(r[0].value) for r in ws.iter_rows(min_row=2, max_col=1) if r[0].value is not None}
+    for o in _edw_overlay():
+        if str(o["PropertyClassCodeDescription"]) not in have:
+            ws.append([o["PropertyClassCodeDescription"], o.get("OCCSCHEME") or "ATC", o.get("OCCTYPE"), o.get("AIROccupancyCode")])
+    bio = io.BytesIO()
+    wb.save(bio)
+    return bio.getvalue()
+
+
+def _edw_tab_load():
+    ss = st.session_state
+    lk, err = _edw_lookups()
+    c1, c2 = st.columns([3, 2], gap="large")
+    with c1:
+        st.markdown("**The quarterly EDW rollup** (the *AmTrust Property Limit Profile - CPP Rollup* CSV)")
+        up = st.file_uploader("EDW rollup CSV", type=["csv"], key="edw_up", label_visibility="collapsed")
+        if up is not None:
+            _edw_load_file(up)
+        raw = ss.get("edw_raw")
+        if raw is not None and not ss.get("edw_missing"):
+            kpis([("Locations", f"{len(raw):,}", ss.edw_name[:34], ""), ("Policies", f"{raw['PolicyNumber'].nunique():,}", "unique policy numbers", ""),
+                  ("TIV", money(float((raw['BuildingAndIBLimit'] + raw['ContentsAndIBLimit'] + raw['OtherCoverageLimit'] + raw['BusinessIncomeExposure']).sum())), "before any peril rules", ""),
+                  ("Premium", money(float(raw['PropertyPremium'].sum())), "sum of the rows", "")])
+        if err:
+            banner(err, "warn" if "Load the two" in err else "bad")
+    with c2:
+        st.markdown("**File settings**")
+        ss.setdefault("edw_quarter", "")
+        st.text_input("Quarter for the file names", key="edw_quarter", help="LOC_EDW_<quarter>.txt and ACC_EDW_<quarter>.txt, as the script names them. Taken from the rollup date (20261001 gives 2026 09).")
+        st.selectbox("Dates in the files", list(edw_mod.DATE_FORMATS), key="edw_datefmt", format_func=lambda x: edw_mod.DATE_FORMATS[x],
+                     help="INCEPTDATE, EXPIREDATE and YEARBUILT are all dates. The script writes yyyy-mm-dd.")
+        st.selectbox("Unknown year built", list(edw_mod.UNKNOWN_YEAR_CHOICES), key="edw_unkyear", format_func=lambda x: edw_mod.UNKNOWN_YEAR_CHOICES[x],
+                     help="YEARBUILT is always a date (01/01/yyyy). Where the EDW has no usable year the script leaves it blank.")
+    ready = ss.get("edw_raw") is not None and not ss.get("edw_missing") and lk is not None
+    stale = ss.get("edw_res") is not None and ss.get("edw_res_key") != _edw_run_key(lk)
+    if stale:
+        banner("The EDW file or the lookups have changed since the last run. Run the transformation again.", "warn")
+    if st.button("Transform to RMS LOC and ACC", type="primary", disabled=not ready, key="edw_go", **STRETCH):
+        _edw_run()
+        st.rerun()
+    res = ss.get("edw_res")
+    if res is not None:
+        fails = int((res["checks"]["Status"] == "FAIL").sum())
+        warns = int((res["checks"]["Status"] == "WARN").sum())
+        bad = int((res["recon"]["Status"] == "CHECK").sum())
+        kpis([("LOC rows", f"{len(res['loc']):,}", f"{res['rows']:,} locations + SS / FF copies", ""), ("ACC rows", f"{len(res['acc']):,}", f"{res['policies']:,} policies", ""),
+              ("Must fix", f"{fails}", "critical checks failing", "bad" if fails else "good"),
+              ("Worth a look", f"{warns}", "warnings", "warn" if warns else "good"), ("Reconciliation", "Agrees" if not bad else f"{bad} to check", "EDW vs the RMS files", "good" if not bad else "warn")])
+        if res["blocked"]:
+            banner(f"<b>{len(res['unmapped_occ'])} occupancy description(s) have no code.</b> Give them a code on the Review tab - the export stays blocked until then.", "bad")
+        elif fails:
+            banner(f"<b>{fails} critical check(s) failing.</b> Look at them on the Review tab.", "bad")
+        else:
+            banner("<b>Transformed.</b> No critical checks failing. Review the warnings and the reconciliation, then export.", "good")
+        with st.expander("What the transformation did (rule for rule as EDW_Data_Cleansing.py, with these changes)"):
+            st.markdown("\n".join(f"- {c}" for c in edw_mod.CHANGES))
+            st.markdown('<p class="note">YEARBUILT is a date (01/01/yyyy) as in the script, not a four-digit year. On the July 2026 rollup the LOC and ACC files are byte-for-byte identical to the script\'s own output.</p>', unsafe_allow_html=True)
+
+
+def _edw_tab_lookups():
+    ss = st.session_state
+    lib = ss.lib
+    if not lib.persistent:
+        banner(f"<b>Warning:</b> {lib.note} The lookups below would be lost on a restart. Set STORE_DIR to a permanent folder.", "bad")
+    st.markdown('<p class="note">The script read these two workbooks from the network drive. Posit Connect cannot see that drive, so load them here once. They are kept in the app\'s store and used for every run until you replace them. '
+                'Keep Excel as the master: after changing codes in the app, download the merged workbook below and put it back on the drive.</p>', unsafe_allow_html=True)
+    lk, err = _edw_lookups()
+    c1, c2 = st.columns(2, gap="large")
+    for col, kind, fname, title in ((c1, "loc", EDW_LOC_LK, "Location lookups"), (c2, "acc", EDW_ACC_LK, "Account lookups")):
+        with col:
+            f = _edw_dir() / fname
+            st.markdown(f"**{title}** - `{fname}`")
+            if f.exists():
+                st.markdown(f"Stored · {len(f.read_bytes()) / 1e3:,.0f} KB · saved {dt.datetime.fromtimestamp(f.stat().st_mtime):%d %b %Y %H:%M} · fingerprint `{_sha(f.read_bytes())[:10]}`")
+            else:
+                st.markdown("*Not loaded yet.*")
+            up = st.file_uploader(f"Replace {fname}", type=["xlsx"], key=f"edw_lkup_{kind}", label_visibility="collapsed")
+            if up is not None and st.button(f"Save {fname}", key=f"edw_lksave_{kind}", type="primary"):
+                data = up.getvalue()
+                tmp = (_edw_dir() / (fname + ".tmp"))
+                tmp.write_bytes(data)
+                try:                                                        # never store a workbook the engine cannot use
+                    other = (_edw_dir() / (EDW_ACC_LK if kind == "loc" else EDW_LOC_LK))
+                    if other.exists():
+                        edw_mod.load_lookups(data if kind == "loc" else other.read_bytes(), other.read_bytes() if kind == "loc" else data)
+                    else:
+                        for sheet, need in edw_mod.LOOKUP_SHEETS[kind].items():
+                            d_ = edw_mod._read_sheet(data, sheet)
+                            if [c for c in need if c not in d_.columns]:
+                                raise edw_mod.EdwError(f"Sheet '{sheet}' is missing column(s).")
+                except Exception as e:
+                    tmp.unlink(missing_ok=True)
+                    flash(f"Not saved - {e}", "warn")
+                else:
+                    os.replace(tmp, _edw_dir() / fname)
+                    ss.pop("edw_lk_cache", None)
+                    flash(f"Saved {fname}. Run the transformation again.")
+                st.rerun()
+    if err and "Load the two" not in err:
+        banner(err, "bad")
+    if lk:
+        cnt = lk["_counts"]
+        kpis([("Product types", f"{cnt['loc_userdef2']:,}", "USERID2", ""), ("Construction", f"{cnt['loc_usertxt1']:,}", "BLDGCLASS", ""), ("Occupancy", f"{cnt['loc_usertxt2']:,}", "OCCTYPE", ""),
+              ("Profit centres", f"{cnt['acc_userdef1']:,}", "USERDEF1", ""), ("Companies", f"{cnt['acc_usertxt2']:,}", "USERTXT2", "")])
+        for n_ in lk["_notes"]:
+            st.markdown(f"- {n_}")
+    ov = _edw_overlay()
+    st.markdown(f"**Occupancy codes added in the app**  ·  {len(ov)}")
+    if ov:
+        df = pd.DataFrame(ov)
+        show_df(df)
+        rm = st.multiselect("Remove", df["PropertyClassCodeDescription"].tolist(), key="edw_ov_rm", label_visibility="collapsed", placeholder="Choose any to remove")
+        b1, b2 = st.columns(2)
+        if b1.button("Remove the chosen codes", key="edw_ov_rmgo", disabled=not rm):
+            _edw_save_overlay([o for o in ov if o["PropertyClassCodeDescription"] not in rm])
+            ss.pop("edw_lk_cache", None)
+            flash(f"Removed {len(rm)} code(s). Run the transformation again.")
+            st.rerun()
+        if (_edw_dir() / EDW_LOC_LK).exists():
+            b2.download_button("Download loc_file_lookups.xlsx with these added", _edw_merged_lookup_bytes(), "loc_file_lookups_merged.xlsx",
+                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+    else:
+        st.markdown('<p class="note">None. When an EDW file has an occupancy that is not in the lookup, you give it a code on the Review tab and it appears here.</p>', unsafe_allow_html=True)
+
+
+def _edw_tab_review():
+    ss = st.session_state
+    res = ss.get("edw_res")
+    if res is None:
+        st.markdown('<p class="note">Run the transformation on the first tab.</p>', unsafe_allow_html=True)
+        return
+    lk, _ = _edw_lookups()
+    uo = res["unmapped_occ"]
+    if len(uo):
+        st.markdown(f"**{len(uo)} occupancy description(s) with no code** - the script stopped here and wrote a list to a spreadsheet. Give each a code and press Save: they are added to the lookup and the transformation runs again.")
+        rows = []
+        for _, r in uo.iterrows():
+            code, air, conf = _edw_suggest(r.iloc[0], lk) if lk else (None, None, 0)
+            rows.append({"Description": r.iloc[0], "Locations": int(r["Locations"]), "TIV": float(r["TIV"]), "Suggested": (f"ATC {code}  (match {conf}%)" if code else "no suggestion"),
+                         "OCCSCHEME": "ATC", "OCCTYPE": code, "AIROccupancyCode": air})
+        df = pd.DataFrame(rows)
+        with st.form("edw_occ_form"):
+            ed = st.data_editor(df, hide_index=True, key=f"edw_occ_ed_{ss.get('edw_res_key')}", **STRETCH, disabled=["Description", "Locations", "TIV", "Suggested"],
+                                column_config={"TIV": st.column_config.NumberColumn(format="%.0f"), "Description": st.column_config.TextColumn(width="large"),
+                                               "OCCSCHEME": st.column_config.SelectboxColumn("OCCSCHEME", options=edw_mod.OCC_SCHEMES, required=True),
+                                               "OCCTYPE": st.column_config.NumberColumn("OCCTYPE (ATC)", min_value=0, step=1, format="%d"),
+                                               "AIROccupancyCode": st.column_config.NumberColumn("AIR code", min_value=0, step=1, format="%d")})
+            go = st.form_submit_button("Save codes and run again", type="primary")
+        st.markdown('<p class="note">Suggestions come from the same keyword and code-list matching the SOV engine uses. They are a starting point - check each one. The AIR code is the one the lookup already pairs with that ATC code. Leave OCCTYPE empty to skip a row.</p>', unsafe_allow_html=True)
+        if go:
+            add = [{"PropertyClassCodeDescription": r["Description"], "OCCSCHEME": r["OCCSCHEME"] or "ATC", "OCCTYPE": int(r["OCCTYPE"]),
+                    "AIROccupancyCode": (None if pd.isna(r["AIROccupancyCode"]) else int(r["AIROccupancyCode"]))} for _, r in ed.iterrows() if pd.notna(r["OCCTYPE"])]
+            if not add:
+                flash("Nothing to save - fill in OCCTYPE for at least one row.", "warn")
+            else:
+                cur = {o["PropertyClassCodeDescription"]: o for o in _edw_overlay()}
+                for a in add:
+                    cur[a["PropertyClassCodeDescription"]] = a
+                _edw_save_overlay(list(cur.values()))
+                ss.pop("edw_lk_cache", None)
+                _edw_run()
+            st.rerun()
+    ucon = res["unmapped_con"]
+    if len(ucon):
+        st.markdown(f"**{len(ucon)} construction description(s) with no code** - BLDGCLASS is blank for these. Add them to `loc_usertxt1` in the lookup workbook and load it again.")
+        show_df(ucon.assign(TIV=ucon["TIV"].map(lambda v: f"{v:,.0f}")))
+    ck = res["checks"]
+    only = st.checkbox("Hide passing checks", True, key="edw_hide_pass")
+    t = ck if not only else ck[ck["Status"] != "PASS"]
+    show_df(_style_status(t[["ID", "Severity", "Check", "Status", "Rows", "EDW file rows (first 10)", "Note"]]))
+    ids = [i for i in ck.loc[ck["Rows"] > 0, "ID"] if i in res.get("masks", {})]
+    if ids:
+        pick = st.selectbox("Show the EDW rows behind a check", ids, format_func=lambda i: f"{i} - {ck.set_index('ID').loc[i, 'Check']}", key="edw_pick")
+        m = res["masks"][pick]
+        cols = [c for c in ("PolicyNumber", "LocationNum", "BuildingNum", "InsuredName", "RiskAddress", "RiskCity", "RiskState", "RiskZip", "PropertyClassCodeDescription", "ConstructionDescription",
+                            "YearBuilt", "PolicyEffDate", "PolicyExpDate", "PropertyPremium") if c in ss.edw_raw.columns]
+        view = ss.edw_raw.loc[m, cols].copy()
+        view.insert(0, "EDW file row", view.index + 2)
+        st.caption(f"{len(view):,} row(s)" + (" - first 1,000 shown" if len(view) > 1000 else ""))
+        show_df(view.head(1000))
+        st.download_button("Download these rows (CSV)", view.to_csv(index=False).encode("utf-8"), f"edw_{pick}_rows.csv", "text/csv", key="edw_pick_dl")
+
+
+def _edw_tab_recon():
+    ss = st.session_state
+    res = ss.get("edw_res")
+    if res is None:
+        st.markdown('<p class="note">Run the transformation on the first tab.</p>', unsafe_allow_html=True)
+        return
+    rec = res["recon"]
+    bad = int((rec["Status"] == "CHECK").sum())
+    banner("The RMS files agree with the EDW on every measure." if not bad else f"<b>{bad} measure(s) to look at.</b> Each is explained in its note; the policy-line differences are policies split by differing attributes (check E18).",
+           "good" if not bad else "warn")
+    st.markdown('<p class="note">Worked out from the EDW file itself, independently of the transformation: TIV by peril, policy lines by peril, the storm-surge and fire-following copies, premium and integrity. '
+                'Premium is shown two ways because each peril line carries the whole policy premium, as in the script.</p>', unsafe_allow_html=True)
+    show_df(_style_status(_edw_fmt_recon(rec)))
+
+
+def _edw_export_files(res, opts, quarter):
+    """Everything for the package, built once per result and file settings."""
+    names = edw_mod.file_names(quarter)
+    lb, ab = edw_mod.to_rms_bytes(res["loc"], opts), edw_mod.to_rms_bytes(res["acc"], opts)
+    return {"names": names, "loc": lb, "acc": ab}
+
+
+def _edw_recon_workbook(res, quarter) -> bytes:
+    rec = _edw_fmt_recon(res["recon"])
+    info = pd.DataFrame([["Quarter", quarter], ["Engine", f"edw_transform {edw_mod.EDW_VERSION} ({edw_mod.EDW_DATE})"], ["App", f"{APP_VERSION} ({APP_DATE})"], ["Created", _now()],
+                         ["EDW locations", f"{res['rows']:,}"], ["EDW policies", f"{res['policies']:,}"], ["LOC rows", f"{len(res['loc']):,}"], ["ACC rows", f"{len(res['acc']):,}"]] +
+                        [[k, f"{v:,} rows"] for k, v in res["lookup_counts"].items()] + [["Lookup note", n_] for n_ in res["lookup_notes"]], columns=["Item", "Value"])
+    sheets = [sheet_from_df("Info", info, widths={0: 28, 1: 60}, autofilter=False), sheet_from_df("Reconciliation", rec, widths={0: 34, 1: 56, 2: 18, 3: 18, 4: 16, 5: 10, 6: 90}),
+              sheet_from_df("Checks", res["checks"], widths={0: 8, 1: 10, 2: 40, 3: 9, 4: 8, 5: 40, 6: 100})]
+    if len(res["unmapped_occ"]):
+        sheets.append(sheet_from_df("Unmapped occupancy", res["unmapped_occ"], widths={0: 70}))
+    if len(res["unmapped_con"]):
+        sheets.append(sheet_from_df("Unmapped construction", res["unmapped_con"], widths={0: 50}))
+    return write_xlsx(sheets)
+
+
+def _edw_qa_workbook(files, quarter) -> bytes:
+    tabs = edw_mod.qa_tables(files["acc"], files["loc"], quarter)
+    return write_xlsx([sheet_from_df(n_[:31], df, autofilter=len(df) > 0) for n_, df in tabs.items()])
+
+
+def _edw_log(kind, key):
+    ss = st.session_state
+    if key in ss.logged or ss.get("edw_res") is None:
+        return
+    ss.logged.add(key)
+    res = ss.edw_res
+    rec = res["recon"].set_index("Measure")
+    tiv = float(rec.loc[[m for m in rec.index if m.startswith("Fire")][0], "RMS files"]) if any(m.startswith("Fire") for m in rec.index) else 0.0
+    ss.lib.log_export({"kind": "export", "account": "amtrust edw", "name": "AmTrust EDW", "period": ss.get("edw_quarter", ""), "profile": "AmTrust EDW", "file": ss.get("edw_name", ""),
+                       "locations": int(res["rows"]), "policies": int(res["policies"]), "tiv": tiv, "fails": int((res["checks"]["Status"] == "FAIL").sum()),
+                       "warns": int((res["checks"]["Status"] == "WARN").sum()), "control_ok": bool((res["recon"]["Status"] != "CHECK").all()), "files": kind})
+
+
+def _edw_tab_export():
+    ss = st.session_state
+    res = ss.get("edw_res")
+    if res is None:
+        st.markdown('<p class="note">Run the transformation on the first tab.</p>', unsafe_allow_html=True)
+        return
+    quarter = ss.get("edw_quarter", "")
+    opts = {"date_format": ss.get("edw_datefmt", "%Y-%m-%d"), "unknown_year": ss.get("edw_unkyear", "blank")}
+    fails = int((res["checks"]["Status"] == "FAIL").sum())
+    ok_to_go = True
+    if res["blocked"]:
+        banner(f"<b>Export is blocked:</b> {len(res['unmapped_occ'])} occupancy description(s) have no code. Give them a code on the Review tab.", "bad")
+        ok_to_go = st.checkbox("Export anyway - OCCSCHEME, OCCTYPE and AIROccupancyCode stay blank for those locations", False, key="edw_force")
+    elif fails:
+        banner(f"{fails} critical check(s) are failing. You can still download, but RMS may reject the files (for example, the same account and location number twice).", "warn")
+    else:
+        banner("Ready for RMS.", "good")
+    st.markdown(f"Files will be named **{edw_mod.file_names(quarter)['loc']}** and **{edw_mod.file_names(quarter)['acc']}** (tab-delimited), dates as **{edw_mod.DATE_FORMATS[opts['date_format']]}**, unknown year built **{edw_mod.UNKNOWN_YEAR_CHOICES[opts['unknown_year']].lower()}**. Change these on the first tab.")
+    key = (ss.get("edw_res_key"), json.dumps(opts, sort_keys=True), quarter)
+    E = ss.get("edw_export") or {}
+    if E.get("key") != key:
+        E = {"key": key}
+        ss.edw_export = E
+    if "files" not in E:
+        if st.button("Prepare the RMS files", type="primary", disabled=not ok_to_go, key="edw_prep"):
+            with st.spinner(f"Writing {len(res['loc']):,} LOC and {len(res['acc']):,} ACC rows..."):
+                E["files"] = _edw_export_files(res, opts, quarter)
+                E["recon"] = _edw_recon_workbook(res, quarter)
+                pkg = {E["files"]["names"]["loc"]: E["files"]["loc"], E["files"]["names"]["acc"]: E["files"]["acc"], f"EDW_Reconciliation_{quarter or 'EDW'}.xlsx": E["recon"]}
+                E["zip"] = make_zip(pkg)
+            st.rerun()
+        return
+    F = E["files"]
+    d1, d2, d3, d4 = st.columns(4)
+    d1.download_button("LOC file", F["loc"], F["names"]["loc"], "text/plain", type="primary", on_click=_edw_log, args=("LOC", key + ("loc",)))
+    d2.download_button("ACC file", F["acc"], F["names"]["acc"], "text/plain", type="primary", on_click=_edw_log, args=("ACC", key + ("acc",)))
+    d3.download_button("RMS package (.zip)", E["zip"], f"EDW_RMS_package_{quarter or 'EDW'}.zip", "application/zip", on_click=_edw_log, args=("package", key + ("zip",)))
+    d4.download_button("Reconciliation (.xlsx)", E["recon"], f"EDW_Reconciliation_{quarter or 'EDW'}.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    st.markdown("**Quarterly QA workbook** (the edw_quarterly_checks.py report: ACC summary, policy types, perils by state and account, dates, building and occupancy classes, file checks)")
+    if "qa" not in E:
+        if st.button("Build the QA workbook", key="edw_qa"):
+            with st.spinner("Reading the files back and summarising them (about a minute)..."):
+                E["qa"] = _edw_qa_workbook(F, quarter)
+            st.rerun()
+    else:
+        st.download_button("Download the QA workbook (.xlsx)", E["qa"], f"EDW_Cleansing_QA_{(quarter or 'EDW').replace(' ', '-')}.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    t1, t2 = st.tabs(["LOC preview", "ACC preview"])
+    with t1:
+        show_df(edw_mod.format_dates(res["loc"].head(200), opts["date_format"], opts["unknown_year"]))
+    with t2:
+        show_df(edw_mod.format_dates(res["acc"].head(200), opts["date_format"], opts["unknown_year"]))
+
+
+def page_edw():
+    ss = st.session_state
+    st.markdown("##### AmTrust EDW to RMS")
+    if edw_mod is None:
+        st.error(f"The EDW engine could not be loaded ({EDW_IMPORT_ERROR}). Put edw_transform.py next to app.py and redeploy.")
+        return
+    show_flash()
+    st.markdown('<p class="note">The quarterly EDW rollup in, RMS LOC and ACC files out - the EDW_Data_Cleansing.py rules, with the lookups kept here and the result reconciled back to the EDW. '
+                'This is separate from the SOV flow: the SOV pages and accounts are untouched.</p>', unsafe_allow_html=True)
+    tabs = st.tabs(["1  Load & transform", "2  Lookups", "3  Review & fix", "4  Reconcile", "5  Export"])
+    with tabs[0]:
+        _edw_tab_load()
+    with tabs[1]:
+        _edw_tab_lookups()
+    with tabs[2]:
+        _edw_tab_review()
+    with tabs[3]:
+        _edw_tab_recon()
+    with tabs[4]:
+        _edw_tab_export()
+
+
 # ---- main -------------------------------------------------------------------------------------------------------------
 def main():
     st.set_page_config(page_title=APP_TITLE, layout="wide", initial_sidebar_state="collapsed")
@@ -7439,11 +7913,11 @@ def main():
     nav()
     ss = st.session_state
     page = ss.page
-    if page not in ("Upload", "Library", "Instructions", "Rules") and ss.raw is None:
+    if page not in ("Upload", "Library", "Instructions", "Rules", "EDW") and ss.raw is None:
         page = "Upload"
     try:
         {"Upload": page_upload, "Review": page_review, "Check": page_check, "Export": page_export,
-         "Rules": page_rules, "Instructions": page_instructions, "Library": page_library}[page]()
+         "Rules": page_rules, "Instructions": page_instructions, "Library": page_library, "EDW": page_edw}[page]()
     except st.errors.StreamlitAPIException:
         raise
     except Exception as e:  # keep the app usable and show something actionable
