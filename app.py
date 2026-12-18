@@ -8632,6 +8632,9 @@ def _edw_tab_dashboard():
     if dash_mod is None:
         st.error(f"The dashboard module could not be loaded ({DASH_IMPORT_ERROR}). Put edw_dashboard_v3_1_0.py next to app.py and redeploy.")
         return
+    url = os.environ.get("EXPOSURE_APP_URL", "")
+    banner("Month-on-month comparison, H3 hexagons, accumulation, hazards and data-quality checks are in the separate <b>Property exposure</b> dashboard"
+           + (f' - <a href="{url}" target="_blank">open it</a>.' if url else " (the edw_exposure folder; set EXPOSURE_APP_URL on this app to link to it here)."), "info")
     st.markdown('<p class="note">The exposure picture of the file you loaded: the map, the profile of the buildings, the mix of the book, the perils and terms, the renewal pipeline and the concentrations. '
                 'TIV = building and other + contents + business income, as in the transformation. It uses the file as loaded - no lookups needed.</p>', unsafe_allow_html=True)
     _edw_dashboard()

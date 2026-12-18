@@ -9,7 +9,7 @@ Streamlit front end, with all the calculations in a separate engine that has no 
 | `edw_exposure.py` | The engine: reading, `prepare()`, 25 data-quality checks, distance to coast, accumulation, H3 hexagons, summaries |
 | `static/` | Barlow fonts (woff2, SIL OFL) used by the theme |
 | `edw_geo.npz` | Natural Earth 1:10m ocean coastline (densified to ~0.75 km) and US state bounding boxes, 1.7 MB |
-| `test_edw_exposure.py` | pytest suite (17 tests) |
+| `test_edw_exposure.py` | pytest suite (22 tests) |
 | `make_synthetic_edw.py` | Builds a realistic full-schema test file with known, recorded data problems |
 | `make_prior_month.py` | Builds a "last month" file from it with known movements (new, lapsed, renewals, FL up, IL down, re-geocodes), to test Compare |
 | `make_geo.py` | Rebuilds `edw_geo.npz` from Natural Earth GeoJSON |
@@ -65,6 +65,15 @@ The engine works these out from the file itself. The Definitions page shows all 
 Every located building is tried as the centre of a circle of the chosen radius, from 100 m up to 25 miles. Points are grouped on a 3D grid on the unit sphere, so there is no projection distortion, Alaska and Hawaii included.
 The table lists the largest circles that do not overlap, so no TIV is counted twice. Each circle also shows how much of its TIV comes from area-level geocodes, because centroid pile-ups create false accumulations.
 The largest circle is tested against a brute-force calculation. At 130k rows it takes 0.3 s at 250 m and about 2 s at 5 km.
+
+## Two layouts: full extract or condensed rollup
+
+Either file loads, as Excel, CSV or Parquet:
+- **Full EDW extract**: all 233 columns. Everything works.
+- **Condensed CPP rollup**: about 45 columns, the file the RMS transformation uses. Building = `BuildingAndIBLimit + OtherCoverageLimit`, contents = `ContentsAndIBLimit`, the same as the RMS files. New / renewal comes from the 2-digit policy term, and dd/mm/yyyy dates are read as written. Checks and hazards that need a column the rollup does not have (GeoCode, ISO360, sprinklers, hazard scores) show as "not in this file", never as passed or failed.
+
+Without a `ReportDate` column, the report date is taken from the file name (`20261214`, `2026-12`, `Dec 2026`), so name monthly files that way.
+The two layouts can be compared with each other. Buildings match the same way, but the page warns that the rollup's building value includes improvements and betterments and other cover.
 
 ## H6 hexagons
 
