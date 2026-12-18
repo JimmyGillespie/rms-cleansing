@@ -4,3 +4,6 @@ pandas>=2.0,<3
 numpy
 requests>=2.31
 openpyxl>=3.1
+pyarrow>=14
+h3>=4.0,<5
+python-calamine>=0.2

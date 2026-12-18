@@ -1,7 +1,8 @@
 """
-EDW Exposure Dashboard  -  Streamlit front end for edw_exposure.py
-==================================================================
-    streamlit run edw_exposure_app.py
+Property exposure  -  Streamlit front end for edw_exposure.py
+=============================================================
+Runs inside the RMS Cleansing app (app.py, page "Exposure"):  edw_exposure_ui.run(embedded=True, edw_source=...)
+or on its own while developing:                                 streamlit run edw_exposure_ui.py
 
 Optional environment variables (Posit Connect "Vars"):
     EDW_PATH    a file (xlsx / csv / parquet) opened automatically on start
@@ -27,7 +28,7 @@ import streamlit as st
 
 import edw_exposure as ex
 
-st.set_page_config(page_title="Property exposure", page_icon=":material/public:", layout="wide", initial_sidebar_state="auto")
+EMBED = False                      # True when the dashboard runs as a page of the RMS Cleansing app (no sidebar, no st.navigation)
 
 # ----------------------------------------------------------------------------------------------------------------------
 # design tokens
@@ -47,7 +48,10 @@ FONT = "Barlow, Segoe UI, sans-serif"
 FONT_FIG = "Barlow Semi Condensed, Barlow, Segoe UI, sans-serif"
 GEO_COLOURS = {"Point / parcel": SERIES[0], "Street (exact)": SERIES[2], "Street (interpolated)": SERIES[3], "Area (ZIP / city)": SERIES[1], "No match code": SERIES[4]}
 
-st.markdown(f"""<style>
+_FONT_FACES = "".join(f"@font-face {{font-family: '{fam}'; src: url('app/static/{fn}.woff2') format('woff2'); font-weight: {w}; font-display: swap;}}"
+                      for fam, fn, w in (("Barlow", "Barlow-Regular", 400), ("Barlow", "Barlow-Medium", 500), ("Barlow", "Barlow-SemiBold", 600),
+                                         ("Barlow Semi Condensed", "BarlowSemiCondensed-Medium", 500), ("Barlow Semi Condensed", "BarlowSemiCondensed-SemiBold", 600)))
+_PAGE_CSS = f"""<style>
 .block-container {{padding-top: 3.6rem; max-width: 1500px;}}
 h1, h2, h3 {{letter-spacing: -0.005em; color: {INK};}}
 [data-testid="stCaptionContainer"] p {{color: {MUTED};}}
@@ -81,7 +85,21 @@ section[data-testid="stSidebar"] hr {{border-color: #2D4A7A;}}
 [data-testid="stDataFrame"] {{font-variant-numeric: tabular-nums;}}
 :focus-visible {{outline: 2px solid #257de0 !important; outline-offset: 2px;}}
 @media (max-width: 760px) {{ .ex-statement {{max-width: none;}} .block-container {{padding-top: 2.4rem;}} }}
-</style>""", unsafe_allow_html=True)
+</style>"""
+_EMBED_CSS = f"""<style>
+.ex-bar {{display: flex; flex-wrap: wrap; gap: 4px 22px; font-size: .88rem; color: {MUTED}; padding: 2px 0 6px 0;}}
+.ex-bar b {{color: {TEXT}; font-weight: 600;}}
+.ex-root h2, .ex-root h3 {{font-family: {FONT_FIG};}}
+</style>"""
+
+
+def _inject_css():
+    """Fonts are served from ./static (needs [server] enableStaticServing = true). In the RMS Cleansing app only the dashboard's own classes are styled,
+    so the host's pages keep their look; on its own the whole page is styled."""
+    css = _PAGE_CSS if not EMBED else _PAGE_CSS.replace(".block-container {{padding-top: 3.6rem; max-width: 1500px;}}", "") + _EMBED_CSS
+    if EMBED:                                    # the host owns the page layout and the sidebar
+        css = "\n".join(ln for ln in css.split("\n") if not ln.startswith((".block-container", "section[data-testid=\"stSidebar\"]", "@media")))
+    st.markdown(css.replace("<style>", "<style>" + _FONT_FACES, 1), unsafe_allow_html=True)      # one block: markdown ends an HTML block at its first </style>
 
 
 def esc(s) -> str:
@@ -148,19 +166,24 @@ def _timer(fut, bar, label, estimate):
     return fut.result()
 
 
-def load_new(data: bytes, name: str, sig: str):
-    """Read, prepare and keep a new extract, showing each stage. Returns the prepared frame."""
+def load_new(data: bytes | None, name: str, sig: str, raw: pd.DataFrame | None = None):
+    """Read, prepare and keep a new extract, showing each stage. Returns the prepared frame. raw: an already-read frame (the file loaded on the AmTrust EDW page)."""
     is_xl = name.lower().endswith((".xlsx", ".xlsm", ".xlsb", ".xls"))
-    mb = len(data) / 1e6
     t0 = time.time()
     with st.status(f"Opening {name}", expanded=True) as box:
-        est = ex.excel_seconds(len(data)) if is_xl else max(1.0, mb / 40)
-        st.write(f"Reading {mb:,.0f} MB. Only the {len(ex.USED_COLUMNS)} columns the dashboard uses are read.")
-        bar = st.progress(0.0)
-        with cf.ThreadPoolExecutor(1) as pool:
-            raw = _timer(pool.submit(ex.read_edw, data, name), bar, "Reading", est)
-        t1 = time.time()
-        bar.progress(1.0, text=f"Read {len(raw):,} rows in {t1 - t0:,.0f} s")
+        if raw is None:
+            mb = len(data) / 1e6
+            est = ex.excel_seconds(len(data)) if is_xl else max(1.0, mb / 40)
+            st.write(f"Reading {mb:,.0f} MB. Only the {len(ex.USED_COLUMNS)} columns the dashboard uses are read.")
+            bar = st.progress(0.0)
+            with cf.ThreadPoolExecutor(1) as pool:
+                raw = _timer(pool.submit(ex.read_edw, data, name), bar, "Reading", est)
+            t1 = time.time()
+            bar.progress(1.0, text=f"Read {len(raw):,} rows in {t1 - t0:,.0f} s")
+        else:
+            raw = raw[[c for c in raw.columns if str(c).strip() in set(ex.USED_COLUMNS)]].copy()
+            raw.columns = [str(c).strip() for c in raw.columns]
+            t1 = time.time()
         st.write("Working out values, geocode precision, distance to coast, hazard bands and data-quality checks.")
         bar2 = st.progress(0.0)
         rd_name = None if "ReportDate" in raw.columns else ex.report_date_from_name(name)
@@ -169,7 +192,7 @@ def load_new(data: bytes, name: str, sig: str):
             d.attrs["report_date_source"] = "file name"
         t2 = time.time()
         d.attrs.update(source=name, raw_columns=len(raw.columns), timings={"read": t1 - t0, "prepare": t2 - t1})
-        fast = ex.to_parquet_bytes(raw) if not name.lower().endswith(".parquet") else None
+        fast = ex.to_parquet_bytes(raw) if (data is not None and not name.lower().endswith(".parquet")) else None
         del raw
         f = _pkl(sig)
         if f:
@@ -198,7 +221,8 @@ def fast_copy(sig):
 def activate(sig, d):
     """Make an extract the open one. Its id goes in the address (?x=...), so a refresh or a shared link reopens it."""
     st.session_state["sig"] = sig
-    st.query_params["x"] = sig[:12]
+    if not EMBED:
+        st.query_params["x"] = sig[:12]
     register_snapshot(sig, d)
 
 
@@ -274,12 +298,28 @@ def snap_label(m):
 # ----------------------------------------------------------------------------------------------------------------------
 # landing: load or reopen an extract
 # ----------------------------------------------------------------------------------------------------------------------
+EDW_SOURCE = None                  # (name, DataFrame, signature) of the file loaded on the host's AmTrust EDW page, when there is one
+
+
 def landing():
-    st.title("Property exposure")
+    if not EMBED:
+        st.title("Property exposure")
     st.markdown("<p class='ex-sub'>Load the Property EDW extract to map the book, find accumulations, check data quality and see what changed since last month. "
                 "Either layout works: the full extract (all columns) or the condensed CPP rollup.</p>", unsafe_allow_html=True)
     left, right = st.columns([1.35, 1], gap="large")
     with left:
+        if EDW_SOURCE is not None:
+            nm, frame, sg = EDW_SOURCE
+            if st.button(f"Use the file loaded on the AmTrust EDW page: {nm} ({len(frame):,} rows)", icon=":material/arrow_forward:", type="primary", key="land_edw"):
+                d = open_saved(sg)
+                try:
+                    d = d if d is not None else load_new(None, nm, sg, raw=frame)
+                except ex.EdwSchemaError as e:
+                    st.error(str(e), icon=":material/error:")
+                    return
+                activate(sg, d)
+                st.rerun()
+            st.caption("Or load another extract:")
         up = st.file_uploader("Load an EDW extract", type=["xlsx", "xlsm", "csv", "txt", "parquet"], key="land_up",
                               help="The full Property EDW extract or the condensed CPP rollup, as Excel, CSV or Parquet. Without a ReportDate column, a date in the "
                                    "file name (20261214, 2026-12, Dec 2026) is used as the report date.")
@@ -324,11 +364,11 @@ def current_data():
     if ss.get("sig"):
         d = open_saved(ss["sig"])
         if d is not None:
-            if st.query_params.get("x") != ss["sig"][:12]:
+            if not EMBED and st.query_params.get("x") != ss["sig"][:12]:
                 st.query_params["x"] = ss["sig"][:12]
             return d
         ss.pop("sig", None)
-    want = st.query_params.get("x")
+    want = None if EMBED else st.query_params.get("x")
     if want and not ss.get("x_tried"):
         ss["x_tried"] = True
         for m in list_snapshots() + [{"sig": k} for k in list(_MEM)]:
@@ -370,28 +410,42 @@ def _options(d, col):
     return sorted(c.astype(str).unique())
 
 
-def sidebar_filters(d) -> dict:
-    f = {}
+def _change_extract():
+    st.session_state.pop("sig", None)
+    st.session_state["edw_path_done"] = True
+    if not EMBED:
+        st.query_params.clear()
+
+
+def _rd_text(d):
     rd = d.attrs.get("report_date")
-    with st.sidebar:
-        st.markdown("<div class='ex-brand'>Property exposure</div>", unsafe_allow_html=True)
-        rd_s = f"{rd.day} {rd:%b %Y}" if rd is not None else "not given"
-        if d.attrs.get("report_date_source") == "file name":
-            rd_s += " (from the file name)"
-        st.markdown(f"<div class='ex-ds'><b>{esc(d.attrs.get('source', ''))}</b><br>{esc(ex.LAYOUTS.get(d.attrs.get('layout'), ''))}<br>Report date {esc(rd_s)}"
-                    f"<br>{len(d):,} buildings</div>", unsafe_allow_html=True)
-        if st.button("Change extract", icon=":material/swap_horiz:", use_container_width=True, key="chg"):
-            st.session_state.pop("sig", None)
-            st.session_state["edw_path_done"] = True
-            st.query_params.clear()
-            st.rerun()
-        st.divider()
-        st.markdown("**Filter the book**")
-        for c in MAIN_FILTERS:
-            f[c] = st.multiselect(ex.DIM_LABEL.get(c, c), _options(d, c), key=f"f_{c}", placeholder="All")
+    s = f"{rd.day} {rd:%b %Y}" if rd is not None else "not given"
+    return s + (" (from the file name)" if d.attrs.get("report_date_source") == "file name" else "")
+
+
+def sidebar_filters(d) -> dict:
+    """The dataset and the filters: in the sidebar on its own, in a 'Filter the book' panel above the pages inside the RMS Cleansing app."""
+    f = {}
+    if EMBED:
+        n_on = st.session_state.get("xs_nf", 0)                                     # filters active on the last run
+        box = st.expander(f"Filter the book ({n_on} active)" if n_on else "Filter the book", icon=":material/filter_alt:", expanded=False)
+    else:
+        box = st.sidebar
+    with box:
+        if not EMBED:
+            st.markdown("<div class='ex-brand'>Property exposure</div>", unsafe_allow_html=True)
+            st.markdown(f"<div class='ex-ds'><b>{esc(d.attrs.get('source', ''))}</b><br>{esc(ex.LAYOUTS.get(d.attrs.get('layout'), ''))}<br>Report date {esc(_rd_text(d))}"
+                        f"<br>{len(d):,} buildings</div>", unsafe_allow_html=True)
+            st.button("Change extract", icon=":material/swap_horiz:", use_container_width=True, key="chg", on_click=_change_extract)
+            st.divider()
+            st.markdown("**Filter the book**")
+        cols = st.columns(3) if EMBED else [st.container()] * 3
+        for i, c in enumerate(MAIN_FILTERS):
+            f[c] = cols[i % 3].multiselect(ex.DIM_LABEL.get(c, c), _options(d, c), key=f"f_{c}", placeholder="All")
         with st.expander("More filters", icon=":material/tune:"):
-            for c in MORE_FILTERS:
-                f[c] = st.multiselect(ex.DIM_LABEL.get(c, c), _options(d, c), key=f"f_{c}", placeholder="All")
+            cols2 = st.columns(3) if EMBED else [st.container()] * 3
+            for i, c in enumerate(MORE_FILTERS):
+                f[c] = cols2[i % 3].multiselect(ex.DIM_LABEL.get(c, c), _options(d, c), key=f"f_{c}", placeholder="All")
             mx = float(d["TIV"].max() or 1)
             lo, hi = st.select_slider("Building TIV", options=[0, 1e5, 2.5e5, 5e5, 1e6, 2.5e6, 5e6, 1e7, 2.5e7, 5e7, 1e8, max(mx, 1e8 + 1)],
                                       value=(0, max(mx, 1e8 + 1)), format_func=lambda v: ex.fmt_money(v) if v < 1e8 + 1 else "Max", key="f_tiv")
@@ -404,12 +458,17 @@ def sidebar_filters(d) -> dict:
                 if k.startswith("f_"):
                     del st.session_state[k]
             st.rerun()
-    return {k: v for k, v in f.items() if v}
+    out = {k: v for k, v in f.items() if v}
+    st.session_state["xs_nf"] = len(out)
+    return out
 
 
 def page_header(title, x, f, intro=None):
     """Title, one line on what the page is for, and the active selection."""
-    st.title(title)
+    if EMBED:
+        st.subheader(title)
+    else:
+        st.title(title)
     if intro:
         st.markdown(f"<p class='ex-sub'>{intro}</p>", unsafe_allow_html=True)
     sel = "the whole book" if not f else esc(ex.describe_filters(f))
@@ -605,8 +664,14 @@ TOOLTIP_STYLE = {"backgroundColor": "#ffffff", "color": TEXT, "fontSize": "12.5p
 PAGES: dict = {}
 
 
-def _link(key, label, icon=None):
-    if key in PAGES:
+def _go(key):
+    st.session_state["xs_section"] = SECTION_TITLES[key]
+
+
+def _link(key, label, icon=None, n=0):
+    if EMBED:
+        st.button(label, icon=icon, key=f"go_{key}_{n}", on_click=_go, args=(key,), type="tertiary" if hasattr(st, "segmented_control") else "secondary")
+    elif key in PAGES:
         st.page_link(PAGES[key], label=label, icon=icon)
 
 
@@ -662,11 +727,11 @@ def page_overview(d, x, f):
         st.subheader("Needs attention")
         box, _ = st.columns([1.05, 1], gap="large")
         with box:
-            for text, page in notes:
+            for n_i, (text, page) in enumerate(notes):
                 a, b = st.columns([3.2, 1.3], vertical_alignment="center")
                 a.markdown(f"<p class='ex-note' style='margin:0'>{esc(text)}</p>", unsafe_allow_html=True)
                 with b:
-                    _link(page, "Open Data quality" if page == "dq" else "Open UW actions", ":material/arrow_forward:")
+                    _link(page, "Open Data quality" if page == "dq" else "Open UW actions", ":material/arrow_forward:", n=n_i)
     st.subheader("Where the TIV is")
     left, right = st.columns(2, gap="large")
     with left:
@@ -1287,40 +1352,74 @@ def page_about(d, x, f):
 # ----------------------------------------------------------------------------------------------------------------------
 # main
 # ----------------------------------------------------------------------------------------------------------------------
-def main():
+SECTIONS = [("overview", "Overview", ":material/dashboard:"), ("map", "Map", ":material/map:"), ("hazards", "Hazards", ":material/storm:"),
+            ("accumulation", "Accumulation", ":material/radar:"), ("compare", "Compare", ":material/compare_arrows:"), ("dq", "Data quality", ":material/rule:"),
+            ("actions", "UW actions", ":material/assignment_late:"), ("explore", "Explore", ":material/travel_explore:"), ("about", "Definitions", ":material/menu_book:")]
+SECTION_TITLES = {k: t for k, t, _ in SECTIONS}
+_SECTION_FN = {"overview": "page_overview", "map": "page_map", "hazards": "page_hazards", "accumulation": "page_accumulation", "compare": "page_compare",
+               "dq": "page_dq", "actions": "page_actions", "explore": "page_explore", "about": "page_about"}
+
+
+def _tools(d, x, f, sig, where):
+    """Summary workbook and the Parquet fast copy."""
+    if where.button("Summary workbook", icon=":material/table_view:", use_container_width=True, help="Every summary for the current selection, in one Excel file", key="wb_make"):
+        st.session_state["wb"] = ex.summary_workbook(x, ex.describe_filters(f))
+    if st.session_state.get("wb"):
+        where.download_button("Download workbook", st.session_state["wb"], "edw_exposure_summary.xlsx", icon=":material/download:", use_container_width=True, key="wb_dl")
+    fc = fast_copy(sig)
+    if fc:
+        where.download_button(f"Fast copy, {len(fc) / 1e6:,.0f} MB", fc, Path(d.attrs.get("source", "edw")).stem + "_fast.parquet", icon=":material/bolt:", key="fc_dl",
+                              use_container_width=True, help="The columns the dashboard uses, as Parquet. Load it next time instead of the Excel file: it opens in about a second.")
+
+
+def run(embedded: bool = False, edw_source=None):
+    """Draw the dashboard. embedded=True inside the RMS Cleansing app: sections in a selector, filters in a panel, no sidebar and no st.navigation.
+    edw_source=(name, DataFrame, signature) offers the file already loaded on the AmTrust EDW page."""
+    global EMBED, EDW_SOURCE
+    EMBED, EDW_SOURCE = embedded, edw_source
+    if not embedded:
+        st.set_page_config(page_title="Property exposure", page_icon=":material/public:", layout="wide", initial_sidebar_state="auto")
+    _inject_css()
     d = current_data()
     if d is None:
+        if embedded:
+            landing()
+            return
         with st.sidebar:
             st.markdown("<div class='ex-brand'>Property exposure</div>", unsafe_allow_html=True)
             st.markdown("<div class='ex-ds'>No extract open.</div>", unsafe_allow_html=True)
         st.navigation([st.Page(landing, title="Property exposure", icon=":material/public:", default=True)], position="hidden").run()
         return
+    sig = st.session_state.get("sig")
+    if embedded:
+        a, b, c = st.columns([5, 1.2, 1.2], vertical_alignment="center")
+        a.markdown(f"<div class='ex-bar'><span><b>{esc(d.attrs.get('source', ''))}</b></span><span>{esc(ex.LAYOUTS.get(d.attrs.get('layout'), ''))}</span>"
+                   f"<span>Report date <b>{esc(_rd_text(d))}</b></span><span><b>{len(d):,}</b> buildings</span></div>", unsafe_allow_html=True)
+        b.button("Change extract", icon=":material/swap_horiz:", use_container_width=True, key="chg", on_click=_change_extract)
+        with c.popover("Downloads", icon=":material/download:", use_container_width=True):
+            holder = st.container()
     f = sidebar_filters(d)
     x = d[ex.filter_mask(d, f)]
-    sig = st.session_state.get("sig")
+    if embedded:
+        _tools(d, x, f, sig, holder)
+        ss = st.session_state
+        ss.setdefault("xs_section", "Overview")
+        titles = [t for _, t, _ in SECTIONS]
+        sel = st.segmented_control("Section", titles, key="xs_section", label_visibility="collapsed") if hasattr(st, "segmented_control") else \
+            st.radio("Section", titles, key="xs_section", horizontal=True, label_visibility="collapsed")
+        key = next((k for k, t, _ in SECTIONS if t == (sel or "Overview")), "overview")
+        globals()[_SECTION_FN[key]](d, x, f)          # only the chosen section is worked out
+        return
     with st.sidebar:
         st.divider()
         st.markdown(f"<div class='ex-ds'><b>{len(x):,}</b> of {len(d):,} buildings selected<br><b>{esc(ex.fmt_money(x['TIV'].sum()))}</b> TIV</div>", unsafe_allow_html=True)
-        if st.button("Summary workbook", icon=":material/table_view:", use_container_width=True, help="Every summary for the current selection, in one Excel file"):
-            st.session_state["wb"] = ex.summary_workbook(x, ex.describe_filters(f))
-        if st.session_state.get("wb"):
-            st.download_button("Download workbook", st.session_state["wb"], "edw_exposure_summary.xlsx", icon=":material/download:", use_container_width=True)
-        fc = fast_copy(sig)
-        if fc:
-            st.download_button(f"Fast copy, {len(fc) / 1e6:,.0f} MB", fc, Path(d.attrs.get("source", "edw")).stem + "_fast.parquet", icon=":material/bolt:",
-                               use_container_width=True, help="The columns the dashboard uses, as Parquet. Load it next time instead of the Excel file: it opens in about a second.")
-    pages = {"overview": st.Page(lambda: page_overview(d, x, f), title="Overview", icon=":material/dashboard:", url_path="overview", default=True),
-             "map": st.Page(lambda: page_map(d, x, f), title="Map", icon=":material/map:", url_path="map"),
-             "hazards": st.Page(lambda: page_hazards(d, x, f), title="Hazards", icon=":material/storm:", url_path="hazards"),
-             "accumulation": st.Page(lambda: page_accumulation(d, x, f), title="Accumulation", icon=":material/radar:", url_path="accumulation"),
-             "compare": st.Page(lambda: page_compare(d, x, f), title="Compare", icon=":material/compare_arrows:", url_path="compare"),
-             "dq": st.Page(lambda: page_dq(d, x, f), title="Data quality", icon=":material/rule:", url_path="data-quality"),
-             "actions": st.Page(lambda: page_actions(d, x, f), title="UW actions", icon=":material/assignment_late:", url_path="actions"),
-             "explore": st.Page(lambda: page_explore(d, x, f), title="Explore", icon=":material/travel_explore:", url_path="explore"),
-             "about": st.Page(lambda: page_about(d, x, f), title="Definitions", icon=":material/menu_book:", url_path="definitions")}
+        _tools(d, x, f, sig, st)
+    pages = {k: st.Page((lambda fn=_SECTION_FN[k]: globals()[fn](d, x, f)), title=t, icon=ic, url_path={"dq": "data-quality", "about": "definitions"}.get(k, k), default=(k == "overview"))
+             for k, t, ic in SECTIONS}
     PAGES.clear()
     PAGES.update(pages)
     st.navigation(list(pages.values()), position="top").run()
 
 
-main()
+if __name__ == "__main__":
+    run()
