@@ -16,6 +16,7 @@ What it changes (each one listed in CHANGES below, and none alters the numbers o
   * the stories / floor area caps use a proper .loc (the chained form stops working in pandas 3);
   * the ACC grouping keeps rows whose name / line of business / company is blank (pandas drops them silently);
   * every output is reconciled back to the EDW (TIV by peril, policy lines, SS / FF copies, premium).
+The frame you pass in may have had rows deleted (the app's Review & fix): keep its original index, and the checks quote the row numbers of the file you loaded.
 YEARBUILT is a DATE (01/01/yyyy), as in the script - never a bare year. A year the script cannot make a date of (blank, 0, before 1753) is left blank by default, which is what the script writes today.
 """
 from __future__ import annotations
@@ -23,22 +24,22 @@ from __future__ import annotations
 import io
 import re
 import warnings
-import zipfile
 
 import numpy as np
 import pandas as pd
 
-EDW_VERSION = "1.0.0"
+EDW_VERSION = "1.1.0"
 EDW_DATE = "2026-12-18"
 
 CHANGES = [
-    "Lookup tables are read from the workbooks you load (kept in the app's store), not from \\\\uk1nas02.",
+    "Lookup tables are read from the workbooks you load (kept in the app's store), not from the network drive.",
     "A lookup key that appears twice with different answers stops the run (a duplicate would multiply exposure rows); an exact repeat is ignored.",
-    "Unmapped occupancies are listed with their locations and TIV, can be given a code in the app, and block the export until they are (the script raised an error).",
+    "Unmapped occupancies are listed with their locations and TIV. Give each a code, skip it (the codes stay blank) or delete its locations - the script raised an error.",
     "Unmapped construction, product type, company and profit centre values are reported (the script left them blank without saying).",
     "Dates that cannot be read, a blank insured name, risk address or policy number are reported as checks (the script stopped, or dropped the row).",
     "Number of stories over 90 and floor area over 999,999 are set to 0 with a proper .loc (the chained form used before stops working in pandas 3).",
     "The ACC grouping keeps policies whose name, line of business or company is blank (pandas dropped them silently).",
+    "Rows can be skipped or deleted before the run (Review & fix); the reconciliation says how many and how much TIV.",
     "Reconciliation to the EDW: TIV by peril, policy lines by peril, SS / FF copies, premium repeated on peril lines, duplicate account + location numbers.",
 ]
 
@@ -53,31 +54,28 @@ REQUIRED_EDW_COLUMNS = [
 
 LOC_COLUMNS = [
     "ACCNTNUM", "LOCNUM", "LOCNAME", "YEARBUILT", "INCEPTDATE", "EXPIREDATE", "STREETNAME", "STATECODE", "COUNTY",
-    "CNTRYSCHEME", "CNTRYCODE", "NUMSTORIES", "FLOORAREA", "USERID1", "USERID2", "USERTXT1", "USERTXT2",
-    "AIRConstructionCode", "BLDGSCHEME", "BLDGCLASS", "AIROccupancyCode", "OCCSCHEME", "OCCTYPE", "EQCV1VAL",
-    "EQCV1LIMIT", "EQSITELIM", "EQCV9VAL", "EQCV9LIMIT", "EQCV2VAL", "EQCV2LIMIT", "EQCV3VAL", "EQCV3LIMIT",
-    "EQCV3POI", "EQCV1DED", "EQCV2DED", "EQCV3DED", "EQCV9DED", "EQSITEDED", "EQCV1VCUR", "EQCV2VCUR", "EQCV3VCUR",
-    "EQCV9VCUR", "EQCV1DCUR", "EQCV2DCUR", "EQCV3DCUR", "EQCV9DCUR", "EQSITEDCUR", "EQCV1LCUR", "EQCV2LCUR",
-    "EQCV3LCUR", "EQCV9LCUR", "EQCOMBINEDDED", "EQCOMBINEDDCUR", "WSCV1VAL", "WSCV1LIMIT", "WSSITELIM", "WSCV9VAL",
-    "WSCV9LIMIT", "WSCV2VAL", "WSCV2LIMIT", "WSCV3VAL", "WSCV3LIMIT", "WSCV3POI", "WSCV1DED", "WSCV2DED", "WSCV3DED",
-    "WSCV9DED", "WSSITEDED", "WSCV1VCUR", "WSCV2VCUR", "WSCV3VCUR", "WSCV9VCUR", "WSCV1DCUR", "WSCV2DCUR",
-    "WSCV3DCUR", "WSCV9DCUR", "WSSITEDCUR", "WSCV1LCUR", "WSCV2LCUR", "WSCV3LCUR", "WSCV9LCUR", "WSCOMBINEDDED",
-    "WSCOMBINEDDCUR", "TOCV1VAL", "TOCV1LIMIT", "TOCV9VAL", "TOCV9LIMIT", "TOCV2VAL", "TOCV2LIMIT", "TOCV3VAL",
+    "CNTRYSCHEME", "CNTRYCODE", "NUMSTORIES", "FLOORAREA", "USERID1", "USERID2", "USERTXT1", "USERTXT2", "AIRConstructionCode",
+    "BLDGSCHEME", "BLDGCLASS", "AIROccupancyCode", "OCCSCHEME", "OCCTYPE", "EQCV1VAL", "EQCV1LIMIT", "EQSITELIM", "EQCV9VAL",
+    "EQCV9LIMIT", "EQCV2VAL", "EQCV2LIMIT", "EQCV3VAL", "EQCV3LIMIT", "EQCV3POI", "EQCV1DED", "EQCV2DED", "EQCV3DED",
+    "EQCV9DED", "EQSITEDED", "EQCV1VCUR", "EQCV2VCUR", "EQCV3VCUR", "EQCV9VCUR", "EQCV1DCUR", "EQCV2DCUR", "EQCV3DCUR",
+    "EQCV9DCUR", "EQSITEDCUR", "EQCV1LCUR", "EQCV2LCUR", "EQCV3LCUR", "EQCV9LCUR", "EQCOMBINEDDED", "EQCOMBINEDDCUR",
+    "WSCV1VAL", "WSCV1LIMIT", "WSSITELIM", "WSCV9VAL", "WSCV9LIMIT", "WSCV2VAL", "WSCV2LIMIT", "WSCV3VAL", "WSCV3LIMIT",
+    "WSCV3POI", "WSCV1DED", "WSCV2DED", "WSCV3DED", "WSCV9DED", "WSSITEDED", "WSCV1VCUR", "WSCV2VCUR", "WSCV3VCUR", "WSCV9VCUR",
+    "WSCV1DCUR", "WSCV2DCUR", "WSCV3DCUR", "WSCV9DCUR", "WSSITEDCUR", "WSCV1LCUR", "WSCV2LCUR", "WSCV3LCUR", "WSCV9LCUR",
+    "WSCOMBINEDDED", "WSCOMBINEDDCUR", "TOCV1VAL", "TOCV1LIMIT", "TOCV9VAL", "TOCV9LIMIT", "TOCV2VAL", "TOCV2LIMIT", "TOCV3VAL",
     "TOCV3LIMIT", "TOCV3POI", "TOCV1DED", "TOCV2DED", "TOCV3DED", "TOCV9DED", "TOSITEDED", "TOCV1VCUR", "TOCV2VCUR",
-    "TOCV3VCUR", "TOCV9VCUR", "TOCV1DCUR", "TOCV2DCUR", "TOCV3DCUR", "TOCV9DCUR", "TOSITEDCUR", "TOCV1LCUR",
-    "TOCV2LCUR", "TOCV3LCUR", "TOCV9LCUR", "TOCOMBINEDDED", "TOCOMBINEDDCUR", "FLCV1VAL", "FLCV1LIMIT", "FLSITELIM",
-    "FLCV9VAL", "FLCV9LIMIT", "FLCV2VAL", "FLCV2LIMIT", "FLCV3VAL", "FLCV3LIMIT", "FLCV3POI", "FLSITEDED",
-    "FLCV1VCUR", "FLCV2VCUR", "FLCV3VCUR", "FLCV9VCUR", "FLCV1DCUR", "FLCV2DCUR", "FLCV3DCUR", "FLCV9DCUR",
-    "FLSITEDCUR", "FLCV1LCUR", "FLCV2LCUR", "FLCV3LCUR", "FLCV9LCUR", "FLCOMBINEDDED", "FLCOMBINEDDCUR", "FRCV1VAL",
-    "FRCV1LIMIT", "FRCV9VAL", "FRCV9LIMIT", "FRCV2VAL", "FRCV2LIMIT", "FRCV3VAL", "FRCV3LIMIT", "FRCV3POI",
-    "FRSITEDED", "FRCV1VCUR", "FRCV2VCUR", "FRCV3VCUR", "FRCV9VCUR", "FRCV1DCUR", "FRCV2DCUR", "FRCV3DCUR",
-    "FRCV9DCUR", "FRSITEDCUR", "FRCV1LCUR", "FRCV2LCUR", "FRCV3LCUR", "FRCV9LCUR", "FRCOMBINEDDED", "FRCOMBINEDDCUR",
-    "TRCV1VAL", "TRCV1LIMIT", "TRCV9VAL", "TRCV9LIMIT", "TRCV2VAL", "TRCV2LIMIT", "TRCV3VAL", "TRCV3LIMIT",
-    "TRCV3POI", "TRSITEDED", "TRCV1VCUR", "TRCV2VCUR", "TRCV3VCUR", "TRCV9VCUR", "TRCV1DCUR", "TRCV2DCUR",
+    "TOCV3VCUR", "TOCV9VCUR", "TOCV1DCUR", "TOCV2DCUR", "TOCV3DCUR", "TOCV9DCUR", "TOSITEDCUR", "TOCV1LCUR", "TOCV2LCUR",
+    "TOCV3LCUR", "TOCV9LCUR", "TOCOMBINEDDED", "TOCOMBINEDDCUR", "FLCV1VAL", "FLCV1LIMIT", "FLSITELIM", "FLCV9VAL",
+    "FLCV9LIMIT", "FLCV2VAL", "FLCV2LIMIT", "FLCV3VAL", "FLCV3LIMIT", "FLCV3POI", "FLSITEDED", "FLCV1VCUR", "FLCV2VCUR",
+    "FLCV3VCUR", "FLCV9VCUR", "FLCV1DCUR", "FLCV2DCUR", "FLCV3DCUR", "FLCV9DCUR", "FLSITEDCUR", "FLCV1LCUR", "FLCV2LCUR",
+    "FLCV3LCUR", "FLCV9LCUR", "FLCOMBINEDDED", "FLCOMBINEDDCUR", "FRCV1VAL", "FRCV1LIMIT", "FRCV9VAL", "FRCV9LIMIT", "FRCV2VAL",
+    "FRCV2LIMIT", "FRCV3VAL", "FRCV3LIMIT", "FRCV3POI", "FRSITEDED", "FRCV1VCUR", "FRCV2VCUR", "FRCV3VCUR", "FRCV9VCUR",
+    "FRCV1DCUR", "FRCV2DCUR", "FRCV3DCUR", "FRCV9DCUR", "FRSITEDCUR", "FRCV1LCUR", "FRCV2LCUR", "FRCV3LCUR", "FRCV9LCUR",
+    "FRCOMBINEDDED", "FRCOMBINEDDCUR", "TRCV1VAL", "TRCV1LIMIT", "TRCV9VAL", "TRCV9LIMIT", "TRCV2VAL", "TRCV2LIMIT", "TRCV3VAL",
+    "TRCV3LIMIT", "TRCV3POI", "TRSITEDED", "TRCV1VCUR", "TRCV2VCUR", "TRCV3VCUR", "TRCV9VCUR", "TRCV1DCUR", "TRCV2DCUR",
     "TRCV3DCUR", "TRCV9DCUR", "TRSITEDCUR", "TRCV1LCUR", "TRCV2LCUR", "TRCV3LCUR", "TRCV9LCUR", "TRCOMBINEDDED",
     "TRCOMBINEDDCUR", "POSTALCODE", "CITY", "EQSLINS", "LATITUDE", "LONGITUDE", "ROOFAGE", "DESIGNCODE",
 ]
-
 ACC_COLUMNS = [
     "ACCNTNUM", "ACCNTNAME", "UWRITRNAME", "INCEPTDATE", "EXPIREDATE", "LOBNAME", "CEDANTID", "CEDANTNAME", "USERDEF1", "USERDEF2", "USERDEF3", "USERTXT1",
     "USERTXT2", "POLICYUSERTXT4", "POLICYNUM", "PARTOF", "UNDCOVAMT", "BLANLIMAMT", "BLANLIMCUR", "UNDCOVCUR", "PARTOFCUR", "POLICYTYPE", "BLANDEDAMT", "BLANPREAMT",
@@ -194,34 +192,47 @@ def _f(s: pd.Series) -> pd.Series:
     return pd.to_numeric(s, errors="coerce").astype("float64")
 
 
-def _csv_rows(mask, df, k=10) -> str:
-    """Row numbers as they appear in the EDW file (header is row 1)."""
-    return ", ".join(str(int(i) + 2) for i in df.index[mask][:k])
+def _file_rows(mask, src, k=10) -> str:
+    """Row numbers as they appear in the EDW file you loaded (the header is row 1)."""
+    return ", ".join(str(int(src[i]) + 2) for i in np.flatnonzero(mask)[:k])
 
 
 def _int_or_na(s: pd.Series) -> pd.Series:
     return pd.to_numeric(s, errors="coerce").round().astype("Int64")
 
 
+def _compact(df: pd.DataFrame, max_unique: int = 5000, skip=("ACCNTNUM", "LOCNUM", "POLICYNUM")) -> pd.DataFrame:
+    """Text columns with few distinct values (USD, 0, 12, a state, a class code ...) as categories: the same file comes out, in a fraction of the memory."""
+    for c in df.columns:
+        if df[c].dtype != object or c in skip:                  # the identifiers get text operations (_SS, _FF): they stay plain text
+            continue
+        u = df[c].dropna().unique()
+        if len(u) <= max_unique and all(isinstance(x, str) for x in u):        # text only: a column that mixes whole numbers and decimals would be rewritten
+            df[c] = df[c].astype("category")
+    return df
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 # the transformation
 # ----------------------------------------------------------------------------------------------------------------------
 def transform_edw(raw: pd.DataFrame, lookups: dict, options: dict | None = None, progress=None) -> dict:
-    """EDW rollup (as read by pd.read_csv) -> {'loc', 'acc', 'checks', 'recon', 'unmapped_occ', 'unmapped_con', 'blocked', ...}."""
+    """EDW rollup (as read by pd.read_csv, possibly with rows deleted) -> {'loc', 'acc', 'checks', 'recon', 'masks', 'unmapped_occ', 'unmapped_con', 'src_index', 'keys', ...}."""
     opt = {**DEFAULT_OPTIONS, **(options or {})}
     step = progress or (lambda msg, frac=None: None)
     miss = [c for c in REQUIRED_EDW_COLUMNS if c not in raw.columns]
     if miss:
         raise EdwError("The EDW file is missing column(s): " + ", ".join(miss) + ". Is it the CPP Rollup export?")
     if not len(raw):
-        raise EdwError("The EDW file has no rows.")
+        raise EdwError("There are no rows left to transform.")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", _NOISE)
         return _transform(raw, lookups, opt, step)
 
 
 def _transform(raw, lookups, opt, step):
-    e = raw.copy().reset_index(drop=True)
+    src = raw.index.to_numpy()
+    raw = raw.reset_index(drop=True)
+    e = raw.copy()
     n = len(e)
     e["FireCoverage"] = "Y"
     L = pd.DataFrame(index=e.index, columns=LOC_COLUMNS, dtype=object)
@@ -359,11 +370,10 @@ def _transform(raw, lookups, opt, step):
 
     # ---- terrorism ----------------------------------------------------------------------------------------------------
     tr_v = {"1": bldg.copy(), "2": cont.copy(), "3": bi.copy()}
-    tr_sited = _f(e["Deductible"])                          # becomes a decimal when some rows are blanked, as in the script
     tr_off = e["Terrorism"] == "N"
     for k in "123":
         tr_v[k][tr_off] = np.nan
-    tr_sited = tr_sited.copy()
+    tr_sited = _f(e["Deductible"])                              # becomes a decimal when some rows are blanked, as in the script
     tr_sited[tr_off] = np.nan
     _put_peril(L, "TR", tr_v, None, tr_sited)
     loc_main = _compact(L)
@@ -375,26 +385,18 @@ def _transform(raw, lookups, opt, step):
     # ---- storm surge and fire following ---------------------------------------------------------------------------------
     step("Storm surge (SS) and fire following (FF) copies", 0.75)
     loc, acc = _add_ss_ff(loc_main, acc)
+
     step("Checks and reconciliation", 0.88)
-    res = {"unmapped_occ": unmapped_occ, "unmapped_con": unmapped_con,
-           "blocked": bool(len(unmapped_occ)), "options": opt, "rows": n, "policies": int(raw["PolicyNumber"].nunique()),
-           "lookup_counts": lookups.get("_counts", {}), "lookup_notes": lookups.get("_notes", [])}
-    res["checks"], res["recon"], res["masks"] = build_checks(raw, e, loc, acc, unmapped_occ, unmapped_con, ok_year, yb)
+    res = {"unmapped_occ": unmapped_occ, "unmapped_con": unmapped_con, "blocked": bool(len(unmapped_occ)), "options": opt, "rows": n,
+           "policies": int(raw["PolicyNumber"].nunique()), "src_index": src, "lookup_counts": lookups.get("_counts", {}), "lookup_notes": lookups.get("_notes", []),
+           "keys": (loc["ACCNTNUM"].iloc[:n].astype(str) + "|" + loc["LOCNUM"].iloc[:n].astype(str)).to_numpy()}
+    res["checks"], res["recon"], res["masks"] = build_checks(raw, src, e, loc, acc, unmapped_occ, unmapped_con, ok_year, yb)
     del e, L, loc_main
     res["loc"], res["acc"] = _compact(loc), _compact(acc)           # the LOC is 288,000 rows x 195 columns: keep it small in memory
     step("Done", 1.0)
     return res
 
 
-def _compact(df: pd.DataFrame, max_unique: int = 5000, skip=("ACCNTNUM", "LOCNUM", "POLICYNUM")) -> pd.DataFrame:
-    """Text columns with few distinct values (USD, 0, 12, a state, a class code ...) as categories: the same file comes out, in a fraction of the memory."""
-    for c in df.columns:
-        if df[c].dtype != object or c in skip:                  # the identifiers get text operations (_SS, _FF): they stay plain text
-            continue
-        u = df[c].dropna().unique()
-        if len(u) <= max_unique and all(isinstance(x, str) for x in u):        # text only: a column that mixes whole numbers and decimals would be rewritten
-            df[c] = df[c].astype("category")
-    return df
 
 
 def _unmapped(e, col, values, raw):
@@ -550,9 +552,8 @@ _SEV_STATUS = {"Critical": "FAIL", "Warning": "WARN", "Info": "INFO"}
 _PCT = re.compile(r"^\d+(\.\d+)?%$")
 
 
-def build_checks(raw, e, loc, acc, unmapped_occ, unmapped_con, ok_year, yb):
-    """-> (checks DataFrame, reconciliation DataFrame, {check id: boolean mask over the EDW rows}). Everything is worked out from the raw EDW, independently of the transformation."""
-    raw = raw.reset_index(drop=True)
+def build_checks(raw, src, e, loc, acc, unmapped_occ, unmapped_con, ok_year, yb):
+    """-> (checks DataFrame, reconciliation DataFrame, {check id: boolean mask over the rows passed in}). Worked out from the raw EDW, independently of the transformation."""
     n = len(raw)
     main = loc.iloc[:n]
     rows, masks = [], {}
@@ -561,7 +562,7 @@ def build_checks(raw, e, loc, acc, unmapped_occ, unmapped_con, ok_year, yb):
         cnt = int(np.asarray(mask).sum()) if count is None else int(count)
         if mask is not None and cnt and len(np.asarray(mask)) == n:
             masks[cid] = np.asarray(mask, dtype=bool)
-        ex = _csv_rows(np.asarray(mask), raw) if (mask is not None and cnt and len(np.asarray(mask)) == n) else ""
+        ex = _file_rows(np.asarray(mask), src) if (mask is not None and cnt and len(np.asarray(mask)) == n) else ""
         rows.append({"ID": cid, "Severity": sev, "Check": name, "Status": "PASS" if cnt == 0 else _SEV_STATUS[sev], "Rows": cnt, "EDW file rows (first 10)": ex,
                      "Note": note if cnt else ""})
 
@@ -576,7 +577,7 @@ def build_checks(raw, e, loc, acc, unmapped_occ, unmapped_con, ok_year, yb):
         note="LOCNUM is the first 10 characters of the policy + location + building number. RMS rejects the same account and location number twice - the rows are repeated in the EDW or share a location / building number.")
     occ_rows = raw["PropertyClassCodeDescription"].astype(str).isin(set(unmapped_occ.iloc[:, 0].astype(str))) if len(unmapped_occ) else pd.Series(False, index=raw.index)
     add("E05", "Critical", "Occupancy description has a code", occ_rows,
-        note=f"{len(unmapped_occ)} description(s) are not in the occupancy lookup. Give each a code on the Review tab - the export stays blocked until then.")
+        note=f"{len(unmapped_occ)} description(s) are not in the occupancy lookup. Give each a code on the Review & fix tab, skip it, or delete its locations.")
     add("E06", "Warning", "Construction description has a code", e["BLDGCLASS"].isna().to_numpy(),
         note=f"{len(unmapped_con)} description(s) are not in the construction lookup (or the description is blank), so BLDGCLASS is blank.")
     add("E07", "Warning", "Product type has a USERID2", e["USERID2"].isna().to_numpy(), note="The product type is not in loc_userdef2, so USERID2 is blank.")
@@ -607,10 +608,13 @@ def build_checks(raw, e, loc, acc, unmapped_occ, unmapped_con, ok_year, yb):
     add("E17", "Warning", "State is 2 letters and ZIP is 5 digits", (raw["RiskState"].astype(str).str.len().ne(2) | (_f(raw["RiskZip"]) > 99999) | (_f(raw["RiskZip"]) < 0)).to_numpy())
     am = acc[acc["USERDEF3"] == "main"]
     split = am[am.duplicated(["ACCNTNUM", "POLICYTYPE"], keep=False)]
-    add("E18", "Warning", "One ACC line per policy and peril", count=split["ACCNTNUM"].nunique(),
+    split_pols = set(split["ACCNTNUM"].astype(str))
+    add("E18", "Warning", "One ACC line per policy and peril", mask=raw["PolicyNumber"].astype(str).isin(split_pols).to_numpy(),
         note="These policies have more than one ACC line for the same peril because insured name, dates, office, line of business, company or profit centre differ between their locations "
-             "(for example " + ", ".join(split["ACCNTNUM"].drop_duplicates().head(3).astype(str)) + "). Premium is repeated on each line.")
+             "(for example " + ", ".join(split["ACCNTNUM"].drop_duplicates().head(3).astype(str)) + "). Premium is repeated on each line. The rows shown are every location of those policies.")
     checks = pd.DataFrame(rows)
+    # E18 counts policies, not rows
+    checks.loc[checks["ID"] == "E18", "Rows"] = len(split_pols)
 
     # ---- reconciliation ------------------------------------------------------------------------------------------------
     rec = []
@@ -652,7 +656,7 @@ def build_checks(raw, e, loc, acc, unmapped_occ, unmapped_con, ok_year, yb):
     line("Premium", "EDW premium (sum of policy totals, as positive values) vs one line per policy", prem_edw_abs, prem_first, tol=1.0, fmt="num2",
          note=f"EDW premium as received: {prem_edw:,.0f}." + (" Difference is negative policy premium made positive." if abs(prem_edw - prem_edw_abs) > 1 else ""))
     line("Premium", "Premium written on every main ACC line (premium is repeated on each peril line)", prem_edw_abs, prem_lines, fmt="num2", status="INFO",
-         note=f"{prem_lines / prem_edw_abs:,.2f}x the EDW premium if every line's premium were added up. Each peril line carries the whole policy premium - as the script does.")
+         note=f"{prem_lines / prem_edw_abs:,.2f}x the EDW premium if every line's premium were added up. Each peril line carries the whole policy premium - as the script does." if prem_edw_abs else "")
     line("Integrity", "Main LOC accounts with no ACC line", 0, len(set(main["ACCNTNUM"]) - set(am["ACCNTNUM"])))
     line("Integrity", "Main ACC accounts with no LOC rows", 0, len(set(am["ACCNTNUM"]) - set(main["ACCNTNUM"])))
     line("Integrity", "Duplicate account + location number in the final LOC", 0, int(loc.duplicated(["ACCNTNUM", "LOCNUM"]).sum()))
