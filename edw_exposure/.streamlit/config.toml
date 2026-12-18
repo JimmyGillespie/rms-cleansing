@@ -3,9 +3,59 @@ gatherUsageStats = false
 
 [server]
 maxUploadSize = 400
+enableStaticServing = true
 
 [client]
 toolbarMode = "viewer"
 
+# Chart-room palette: AmTrust ink navy on white paper, survey-grey surfaces, hairline rules.
+# Barlow (from US highway signage lettering) for text; Barlow Semi Condensed for headings and figures. Fonts are bundled in ./static (SIL OFL).
 [theme]
+base = "light"
 primaryColor = "#12284C"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F2F4F7"
+textColor = "#18202B"
+linkColor = "#1F5FA8"
+borderColor = "#D7DDE5"
+dataframeBorderColor = "#E3E7ED"
+dataframeHeaderBackgroundColor = "#F2F4F7"
+showWidgetBorder = true
+baseRadius = "4px"
+buttonRadius = "4px"
+font = "Barlow, 'Segoe UI', sans-serif"
+headingFont = "'Barlow Semi Condensed', Barlow, 'Segoe UI', sans-serif"
+headingFontWeights = [600, 600, 600, 500, 500, 500]
+headingFontSizes = ["2.4rem", "1.55rem", "1.2rem", "1rem", "0.95rem", "0.9rem"]
+baseFontSize = 15
+chartCategoricalColors = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+chartSequentialColors = ["#cce3fd", "#b6d5f8", "#9dc8f7", "#84b9f3", "#6aabf1", "#519ced", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"]
+
+[[theme.fontFaces]]
+family = "Barlow"
+url = "app/static/Barlow-Regular.woff2"
+weight = 400
+[[theme.fontFaces]]
+family = "Barlow"
+url = "app/static/Barlow-Medium.woff2"
+weight = 500
+[[theme.fontFaces]]
+family = "Barlow"
+url = "app/static/Barlow-SemiBold.woff2"
+weight = 600
+[[theme.fontFaces]]
+family = "Barlow Semi Condensed"
+url = "app/static/BarlowSemiCondensed-Medium.woff2"
+weight = 500
+[[theme.fontFaces]]
+family = "Barlow Semi Condensed"
+url = "app/static/BarlowSemiCondensed-SemiBold.woff2"
+weight = 600
+
+[theme.sidebar]
+backgroundColor = "#12284C"
+secondaryBackgroundColor = "#1C3663"
+textColor = "#F3F6FA"
+borderColor = "#2D4A7A"
+primaryColor = "#9DC8F7"
+linkColor = "#B6D5F8"

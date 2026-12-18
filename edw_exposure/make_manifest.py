@@ -11,7 +11,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ENTRY = "edw_exposure_app.py"
-FILES = [ENTRY, "edw_exposure.py", "edw_geo.npz", "requirements.txt", ".streamlit/config.toml"]
+FILES = [ENTRY, "edw_exposure.py", "edw_geo.npz", "requirements.txt", ".streamlit/config.toml"] + sorted(
+    str(p.relative_to(HERE)).replace("\\", "/") for p in (HERE / "static").glob("*") if p.is_file())
 IMAGE = "amtprdacrk8s01.azurecr.io/content-pro-krb-r4.3.1-p3.11.9-q1.5.57-ubuntu2204:posit-connect-pkg-resources-fix.latest"
 
 missing = [f for f in FILES if not (HERE / f).exists()]

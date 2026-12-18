@@ -15,10 +15,10 @@
   },
   "files": {
     "edw_exposure_app.py": {
-      "checksum": "99dbf498658e9d23437a8de0de0ea269"
+      "checksum": "d1d60f4d4c986d5f6e28647ba64dabb9"
     },
     "edw_exposure.py": {
-      "checksum": "e1bb40267307288dfbb30aa628bb4476"
+      "checksum": "c316bcbbd085ba46dea8b0af14495e05"
     },
     "edw_geo.npz": {
       "checksum": "980214c20b91ca15182c299d536a37bc"
@@ -27,7 +27,25 @@
       "checksum": "05b4d02e016de9a4f2fe09ccf02314ab"
     },
     ".streamlit/config.toml": {
-      "checksum": "54f83e2e261de343a06faf1880c39fa9"
+      "checksum": "e0c7f2193bcac08f5c0c3dfed8a8bd1e"
+    },
+    "static/Barlow-Medium.woff2": {
+      "checksum": "b438177d3f1ca3584fad7407830afe0d"
+    },
+    "static/Barlow-Regular.woff2": {
+      "checksum": "1f839dc1b5aadaa676d9dabe311ff41d"
+    },
+    "static/Barlow-SemiBold.woff2": {
+      "checksum": "5333fe4cbd51d29bdcf90bc1a6b4ffb9"
+    },
+    "static/BarlowSemiCondensed-Medium.woff2": {
+      "checksum": "58d71c78466d8ca2c584b4cc57caf855"
+    },
+    "static/BarlowSemiCondensed-SemiBold.woff2": {
+      "checksum": "73382ec1781f233c7d7f9349f4e8ef6d"
+    },
+    "static/OFL.txt": {
+      "checksum": "46cbde1f44ff31807ec209f1b72acad2"
     }
   },
   "environment": {

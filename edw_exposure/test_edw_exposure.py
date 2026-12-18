@@ -21,7 +21,7 @@ SYNTH = os.environ.get("EDW_SYNTH", "edw_synth.parquet")
 def raw():
     if not Path(SAMPLE).exists():
         pytest.skip("sample extract not found")
-    return ex.read_edw(Path(SAMPLE).read_bytes(), SAMPLE)
+    return ex.read_edw(Path(SAMPLE).read_bytes(), SAMPLE, only=None)
 
 
 @pytest.fixture(scope="module")
@@ -166,3 +166,24 @@ def test_compare_against_known_answer(prior, big):
     assert by.iloc[0]["State"] == "FL" and by.iloc[-1]["State"] == "IL"     # FL values up 25%, lapses weighted to IL
     h = ex.compare_by(prior, big, "H6", sb, sc)
     assert abs(h["Change"].sum() - (big.loc[big["Has coords"], "TIV"].sum() - prior.loc[prior["Has coords"], "TIV"].sum())) < 1
+
+
+# ---- reading ------------------------------------------------------------------------------------------------------------
+def test_used_columns_cover_prepare(raw):
+    """Reading only USED_COLUMNS must give exactly the same dashboard as reading every column."""
+    full = ex.prepare(raw)
+    pruned = ex.prepare(raw[[c for c in raw.columns if c in ex.USED_COLUMNS]])
+    assert list(full.columns) == list(pruned.columns)
+    for c in full.columns:
+        assert full[c].astype(str).equals(pruned[c].astype(str)), c
+
+
+def test_fast_excel_reader_matches_pandas(raw):
+    if not SAMPLE.endswith(".xlsx"):
+        pytest.skip("needs the .xlsx sample")
+    fast = ex.read_edw(Path(SAMPLE).read_bytes(), SAMPLE)
+    slow = pd.read_excel(SAMPLE)[list(fast.columns)]
+    a, b = ex.prepare(fast), ex.prepare(slow)
+    assert abs(a["TIV"].sum() - b["TIV"].sum()) < 1
+    assert (a["DQ score"].to_numpy() == b["DQ score"].to_numpy()).all()
+    assert len(fast.columns) < len(raw.columns)

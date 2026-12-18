@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-VERSION = "1.1.0"
+VERSION = "1.2.1"
 VERSION_DATE = "2026-12-18"
 R_KM = 6371.0088
 KM_PER_MILE = 1.609344
@@ -42,6 +42,22 @@ REQUIRED = ["PolicyNumber", "LocationNum", "BuildingNum", "RiskState", "Latitude
 # the value columns, with the names the redacted CPP rollup uses as fall-backs
 VALUE_ALIASES = {"BuildingLimit": ["BuildingLimit", "BuildingAndIBLimit"], "ContentsLimit": ["ContentsLimit", "ContentsAndIBLimit"],
                  "BusinessIncomeExposure": ["BusinessIncomeExposure"]}
+
+
+# Every EDW column the dashboard reads. Reading only these (about 85 of 233) cuts the time and memory of an Excel load roughly in half;
+# test_used_columns_cover_prepare checks that nothing outside this list is needed.
+USED_COLUMNS = sorted(set("""
+PolicyNumber LocationNum BuildingNum InsuredName RiskAddress RiskCity RiskCounty RiskState RiskZip Latitude Longitude GeoCode ReportDate PolicyEffDate PolicyExpDate
+NewRenewFlag ProfitCenterName ProfitCenterGroup ProfitCenterDistribution SalesRegionName AgtMegaRegIonName AgtName UWName UWOfcName CompanyName ProgramName ProductType LOB
+Segment PropertySegmentGroup IndustryGrouping SmallMiddle System PolicySource PropertyClassCodeDescription RiskType
+BuildingLimit ContentsLimit BusinessIncomeExposure BuildingAndIBLimit ContentsAndIBLimit TIV PropertyPremium ISO360Valuation PriorTermBuildingLimit OrdinanceOrLawTotalLimit BI_Value
+ConstructionDescription YearBuilt NumberOfStories BuildingArea Sprinklered ProtectionClass BCEG YearRoofingUpdated
+EarthquakeCoverage FloodCoverage WindHailExcluded Terrorism EQTotalLimit FloodLimit Deductible WindHailDeductiblePercent WindHailDeductibleAmount WindHailDedGuidance
+WindHailActionNeeded AOPActionNeeded WindHailDedProposed NewAOPD
+DistanceToCoast WildFireRiskScore WildFireRiskLevel WildFireRiskDescription WildFireDistanceToHighRisk HailScore TornadoScore StraightLineScore FloodRiskScore FloodZone
+ViolentCrimeScore MMI HabitationalRiskScore ClaimCount TotalIncurredAmount
+NumberOfStoriesGrouping BuildingAreaGrouping YearBuiltGrouping TIVBand
+""".split()))
 
 
 class EdwSchemaError(ValueError):
@@ -75,22 +91,58 @@ def check_schema(raw: pd.DataFrame) -> dict:
 # ----------------------------------------------------------------------------------------------------------------------
 # reading
 # ----------------------------------------------------------------------------------------------------------------------
-def read_edw(data: bytes, name: str, sheet=0) -> pd.DataFrame:
-    """xlsx / xlsm / xlsb / csv / txt (tab) / parquet -> DataFrame. Excel is read with calamine when it is installed (about 10x faster than openpyxl)."""
+def _keep(cols, only):
+    return [c for c in cols if only is None or str(c).strip() in only]
+
+
+def _read_excel_fast(data: bytes, sheet=0, only=None) -> pd.DataFrame:
+    """Excel with calamine (Rust), streaming the rows and keeping only the columns asked for: about 2x faster than pandas.read_excel and a
+    fraction of the memory, because the other ~150 columns never become Python objects."""
+    from python_calamine import CalamineWorkbook
+    wb = CalamineWorkbook.from_filelike(io.BytesIO(data))
+    sh = wb.get_sheet_by_index(sheet) if isinstance(sheet, int) else wb.get_sheet_by_name(sheet)
+    it = sh.iter_rows()
+    try:
+        header = [str(h).strip() for h in next(it)]
+    except StopIteration:
+        return pd.DataFrame()
+    idx = [i for i, h in enumerate(header) if h and (only is None or h in only)]
+    cols = [[] for _ in idx]
+    for row in it:
+        m = len(row)
+        for j, i in enumerate(idx):
+            v = row[i] if i < m else None
+            cols[j].append(None if v == "" else v)
+    df = pd.DataFrame({header[i]: pd.Series(c, dtype=object) for i, c in zip(idx, cols)})
+    return df.infer_objects()
+
+
+def excel_seconds(n_bytes: int) -> float:
+    """Rough time to read an .xlsx of this size (measured: 116 MB, 130k rows x 233 columns -> ~19 s)."""
+    return max(1.0, n_bytes / 6.5e6)
+
+
+def read_edw(data: bytes, name: str, sheet=0, only=USED_COLUMNS) -> pd.DataFrame:
+    """xlsx / xlsm / xlsb / csv / txt (tab) / parquet -> DataFrame with only the columns the dashboard uses (only=None keeps every column).
+    Excel goes through calamine when it is installed, otherwise the slow, safe openpyxl reader."""
     n = name.lower()
+    only = set(only) if only is not None else None
     bio = io.BytesIO(data)
     if n.endswith(".parquet"):
-        df = pd.read_parquet(bio)
+        import pyarrow.parquet as pq
+        have = pq.ParquetFile(bio).schema_arrow.names
+        bio.seek(0)
+        df = pd.read_parquet(bio, columns=_keep(have, only))
     elif n.endswith((".csv", ".txt", ".tsv")):
         head = data[:4096].decode("utf-8-sig", errors="ignore")
         sep = "\t" if head.count("\t") > head.count(",") else ","
-        df = pd.read_csv(bio, sep=sep, low_memory=False, encoding="utf-8-sig")
+        df = pd.read_csv(bio, sep=sep, low_memory=False, encoding="utf-8-sig", usecols=(lambda c: str(c).strip() in only) if only else None)
     else:
         try:
-            df = pd.read_excel(bio, sheet_name=sheet, engine="calamine")
-        except Exception:                                   # calamine missing or the file is unusual: the slow, safe reader
-            bio.seek(0)
+            df = _read_excel_fast(data, sheet, only)
+        except ImportError:
             df = pd.read_excel(bio, sheet_name=sheet, engine="openpyxl" if not n.endswith(".xlsb") else "pyxlsb")
+            df = df[_keep(df.columns, only)]
     df.columns = [str(c).strip() for c in df.columns]
     return df
 
@@ -121,19 +173,34 @@ def _txt(raw, c, default="Unknown"):
     return raw[c]
 
 
+def _on_uniques(s: pd.Series, fn, na=None) -> np.ndarray:
+    """fn applied to each distinct value only, then spread back over the rows (a 130k-row column usually has a few hundred values).
+    Missing values get na."""
+    codes, uniq = pd.factorize(s.astype("object"), use_na_sentinel=True)
+    out = np.asarray([fn(v) for v in uniq] + [na], dtype=object)
+    return out[codes]
+
+
 def _str(s: pd.Series, na: str = "") -> pd.Series:
     """Plain Python text, missing values -> na (works the same on pandas 2 and 3, whose str dtype keeps NaN)."""
-    return s.astype("object").map(lambda v: na if v is None or v is pd.NA or v is pd.NaT or (isinstance(v, float) and v != v) else str(v))
+    return pd.Series(_on_uniques(s, lambda v: na if v is None or v is pd.NA or v is pd.NaT or (isinstance(v, float) and v != v) else str(v), na),
+                     index=s.index, dtype=object)
 
 
 _BLANK = {"", "nan", "none", "null", "na", "n/a", "-n/a-", "<na>", "nat", "unknown"}
 
 
-def _cat(s: pd.Series, order=None, title=False) -> pd.Categorical:
-    s = _str(s, "Unknown").str.strip()
+def _clean_label(v, title=False) -> str:
+    if v is None or v is pd.NA or v is pd.NaT or (isinstance(v, float) and v != v):
+        return "Unknown"
+    t = str(int(v)) if isinstance(v, float) and v.is_integer() else str(v).strip()       # 4.0 from Excel reads as 4
     if title:
-        s = s.str.title()
-    s = s.where(~s.str.lower().isin(_BLANK), "Unknown")
+        t = t.title()
+    return "Unknown" if t.lower() in _BLANK else t
+
+
+def _cat(s: pd.Series, order=None, title=False) -> pd.Categorical:
+    s = pd.Series(_on_uniques(s, lambda v: _clean_label(v, title), "Unknown"), index=s.index)
     if order is not None:
         return pd.Categorical(s, categories=order, ordered=True)
     cats = sorted(set(s) - {"Unknown"}) + (["Unknown"] if (s == "Unknown").any() else [])
@@ -142,8 +209,10 @@ def _cat(s: pd.Series, order=None, title=False) -> pd.Categorical:
 
 def _yn(s: pd.Series) -> pd.Series:
     """Y / N flags -> 'Y', 'N' or 'Unknown'."""
-    v = _str(s).str.strip().str.upper()
-    return v.map(lambda x: "Y" if x in ("Y", "YES", "TRUE", "1") else ("N" if x in ("N", "NO", "FALSE", "0") else "Unknown"))
+    def f(v):
+        x = _clean_label(v).upper()
+        return "Y" if x in ("Y", "YES", "TRUE", "1") else ("N" if x in ("N", "NO", "FALSE", "0") else "Unknown")
+    return pd.Series(_on_uniques(s, f, "Unknown"), index=s.index)
 
 
 def _band(values, edges, labels, unknown="Unknown") -> pd.Categorical:
@@ -165,8 +234,8 @@ def _parse_miles(s: pd.Series) -> pd.Series:
 
 def _excel_mangled(s: pd.Series) -> np.ndarray:
     """Cells Excel turned into dates (e.g. a '5-10' band read as 5 October)."""
-    return s.map(lambda v: isinstance(v, (pd.Timestamp, np.datetime64)) or type(v).__name__ in ("datetime", "date") or
-                 (isinstance(v, str) and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}( 00:00:00)?", v.strip())))).to_numpy(dtype=bool)
+    return _on_uniques(s, lambda v: isinstance(v, (pd.Timestamp, np.datetime64)) or type(v).__name__ in ("datetime", "date") or
+                       (isinstance(v, str) and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}( 00:00:00)?", v.strip()))), False).astype(bool)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -723,7 +792,7 @@ def describe_filters(f: dict) -> str:
             bits.append(f"search '{v}'")
         elif k == "precise_only":
             bits.append("street / point geocodes only")
-    return " · ".join(bits) or "Whole file"
+    return "; ".join(bits) or "Whole file"
 
 
 def totals(d: pd.DataFrame) -> dict:
@@ -1178,14 +1247,14 @@ def compare_by(base: pd.DataFrame, cur: pd.DataFrame, by: str, sb=None, sc=None)
     tot = float(out["Change"].abs().sum()) or 1.0
     out["Share of movement %"] = out["Change"].abs() / tot * 100
     out = out.reset_index().rename(columns={"index": by})
-    if by == "H6":
+    if re.fullmatch(r"H\d", by):                     # a hexagon column (H6 is built in; H3-H9 can be added with cell_ids)
         out = out[out[by] != ""]
         lat, lon = cell_centre(out[by])
         out["lat"], out["lon"] = lat, lon
         # name each hexagon after the place carrying most TIV in it (current file first, then baseline)
-        both = pd.concat([cur[["H6", "City", "State", "TIV"]], base[["H6", "City", "State", "TIV"]]])
-        pl = both.assign(p=both["City"].astype(str) + ", " + both["State"].astype(str)).groupby(["H6", "p"])["TIV"].sum().reset_index()
-        pl = pl.sort_values("TIV", ascending=False).drop_duplicates("H6").set_index("H6")["p"]
+        both = pd.concat([cur[[by, "City", "State", "TIV"]], base[[by, "City", "State", "TIV"]]])
+        pl = both.assign(p=both["City"].astype(str) + ", " + both["State"].astype(str)).groupby([by, "p"])["TIV"].sum().reset_index()
+        pl = pl.sort_values("TIV", ascending=False).drop_duplicates(by).set_index(by)["p"]
         out.insert(1, "Place", out[by].map(pl).fillna(""))
     return out.sort_values("Change", ascending=False).reset_index(drop=True)
 
@@ -1219,3 +1288,23 @@ def dq_compare(base: pd.DataFrame, cur: pd.DataFrame) -> pd.DataFrame:
     out["Change in rows"] = out["Current rows"] - out["Baseline rows"]
     out = out[(out["Baseline rows"] > 0) | (out["Current rows"] > 0)]
     return out.reset_index()
+
+
+def auto_res(lat, lon) -> int:
+    """An H3 resolution that suits the extent of the points: the whole US -> 4 (~22 km), a state -> 5-6, a city -> 7-8."""
+    lat, lon = np.asarray(lat, float), np.asarray(lon, float)
+    ok = ~(np.isnan(lat) | np.isnan(lon))
+    if ok.sum() < 2:
+        return 6
+    lo0, lo1 = np.percentile(lon[ok], [3, 97])
+    la0, la1 = np.percentile(lat[ok], [3, 97])
+    span = max(lo1 - lo0, (la1 - la0) * 1.3)
+    return 4 if span > 18 else 5 if span > 6 else 6 if span > 2 else 7 if span > 0.6 else 8
+
+
+def with_hex(d: pd.DataFrame, res: int) -> pd.DataFrame:
+    """A light frame for compare_by on another hexagon size: the columns it needs plus H<res>."""
+    cols = ["TIV", "Premium", "City", "State"]
+    x = d[cols].copy()
+    x[f"H{res}"] = d["H6"].to_numpy() if res == 6 else cell_ids(d["Lat"].to_numpy(), d["Lon"].to_numpy(), res)
+    return x

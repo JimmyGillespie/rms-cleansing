@@ -4,16 +4,18 @@ EDW Exposure Dashboard  -  Streamlit front end for edw_exposure.py
     streamlit run edw_exposure_app.py
 
 Optional environment variables (Posit Connect "Vars"):
-    EDW_PATH    a file (xlsx / csv / parquet) loaded automatically on start
-    STORE_DIR   a folder that survives restarts - the prepared file is cached there, so a reload is instant
+    EDW_PATH    a file (xlsx / csv / parquet) opened automatically on start
+    STORE_DIR   a folder that survives restarts: every extract loaded is kept there, so it reopens instantly and can be compared later
 """
 from __future__ import annotations
 
+import concurrent.futures as cf
 import hashlib
 import io
 import json
 import os
 import pickle
+import threading
 import time
 from pathlib import Path
 
@@ -25,31 +27,75 @@ import streamlit as st
 
 import edw_exposure as ex
 
-st.set_page_config(page_title="EDW Exposure", page_icon=":material/public:", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title="Property exposure", page_icon=":material/public:", layout="wide", initial_sidebar_state="auto")
 
 # ----------------------------------------------------------------------------------------------------------------------
-# palette (validated reference instance: categorical slots in fixed order, one-hue blue ramp, reserved status colours)
+# design tokens
+#   ink navy #12284C (brand, headings, sidebar) · paper #FFFFFF · survey grey #F2F4F7 · rule #D7DDE5 · text #18202B / muted #5D6B7E
+#   data: validated categorical slots in fixed order, one-hue blue ramp, red / blue diverging pair, reserved status colours
+#   type: Barlow (text) and Barlow Semi Condensed (headings, figures), tabular numerals
 # ----------------------------------------------------------------------------------------------------------------------
+INK, RULE, MUTED = "#12284C", "#D7DDE5", "#5D6B7E"
 SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 OTHER = "#b8bfc9"
 BLUE_RAMP = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"]
 STATUS = {"Critical": "#dc3c3d", "Major": "#f18a59", "Minor": "#fbb315", "Good": "#0aac23"}
 SEV_ICON = {"Critical": ":material/error:", "Major": ":material/warning:", "Minor": ":material/info:"}
 SEV_TEXT = {"Critical": "🔴 Critical", "Major": "🟠 Major", "Minor": "🟡 Minor"}
-TEXT, TEXT2, GRID = "#191919", "#666666", "#e9ecef"
+TEXT, TEXT2, GRID = "#18202B", MUTED, "#E6EAF0"
+FONT = "Barlow, Segoe UI, sans-serif"
+FONT_FIG = "Barlow Semi Condensed, Barlow, Segoe UI, sans-serif"
 GEO_COLOURS = {"Point / parcel": SERIES[0], "Street (exact)": SERIES[2], "Street (interpolated)": SERIES[3], "Area (ZIP / city)": SERIES[1], "No match code": SERIES[4]}
 
-st.markdown("""<style>
-[data-testid="stMetricValue"] {font-size: 1.55rem;}
-[data-testid="stMetricLabel"] p {font-size: .82rem; color: #666;}
-.block-container {padding-top: 1.6rem;}
-div[data-testid="stCaptionContainer"] p {color:#666}
+st.markdown(f"""<style>
+.block-container {{padding-top: 3.6rem; max-width: 1500px;}}
+h1, h2, h3 {{letter-spacing: -0.005em; color: {INK};}}
+[data-testid="stCaptionContainer"] p {{color: {MUTED};}}
+/* figures: tabular, semi-condensed */
+[data-testid="stMetricValue"], [data-testid="stMetricValue"] div {{font-family: {FONT_FIG}; font-weight: 600; font-size: 1.85rem; color: {INK};
+  font-variant-numeric: tabular-nums; line-height: 1.15;}}
+[data-testid="stMetricLabel"] p {{font-size: .86rem; color: {MUTED}; font-weight: 500;}}
+[data-testid="stMetricDelta"] {{font-size: .82rem;}}
+/* metrics read as a ledger: a hairline to the left of each figure, no boxes */
+[data-testid="stMetric"] {{border-left: 1px solid {RULE}; padding: 2px 0 4px 14px; background: none;}}
+/* page header */
+.ex-head {{display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 28px; margin: -0.4rem 0 1.1rem 0; padding-bottom: .65rem; border-bottom: 1px solid {RULE};}}
+.ex-head span {{font-size: .86rem; color: {MUTED};}}
+.ex-head b {{font-weight: 600; color: {TEXT};}}
+.ex-filters {{font-size: .86rem; color: {MUTED}; margin: -0.6rem 0 1rem 0;}}
+.ex-filters b {{color: {INK}; font-weight: 600;}}
+/* the overview statement: the one large typographic moment */
+.ex-statement {{font-family: {FONT_FIG}; font-weight: 500; font-size: clamp(1.7rem, 2.5vw, 2.6rem); line-height: 1.14; color: {INK};
+  max-width: 24ch; margin: .2rem 0 1.2rem 0; font-variant-numeric: tabular-nums;}}
+.ex-sub {{font-size: 1.02rem; color: {MUTED}; max-width: 62ch; line-height: 1.5;}}
+.ex-note {{font-size: .9rem; color: {MUTED}; line-height: 1.5; max-width: 60ch;}}
+.ex-saved {{display: grid; grid-template-columns: 1fr auto; gap: 2px 16px; padding: 10px 0; border-top: 1px solid {RULE};}}
+.ex-saved .n {{font-weight: 600; color: {TEXT};}}
+.ex-saved .m {{font-size: .86rem; color: {MUTED};}}
+/* sidebar */
+section[data-testid="stSidebar"] .ex-brand {{font-family: {FONT_FIG}; font-weight: 600; font-size: 1.35rem; color: #fff; margin: 0 0 .1rem 0;}}
+section[data-testid="stSidebar"] .ex-ds {{font-size: .86rem; color: #C9D5E6; line-height: 1.45; margin-bottom: .4rem;}}
+section[data-testid="stSidebar"] .ex-ds b {{color: #fff; font-weight: 600;}}
+section[data-testid="stSidebar"] hr {{border-color: #2D4A7A;}}
+/* figures in tables */
+[data-testid="stDataFrame"] {{font-variant-numeric: tabular-nums;}}
+:focus-visible {{outline: 2px solid #257de0 !important; outline-offset: 2px;}}
+@media (max-width: 760px) {{ .ex-statement {{max-width: none;}} .block-container {{padding-top: 2.4rem;}} }}
 </style>""", unsafe_allow_html=True)
 
 
+def esc(s) -> str:
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("$", "&#36;")
+
+
 # ----------------------------------------------------------------------------------------------------------------------
-# data
+# data: every extract is prepared once, then kept (in this process for everyone, and in STORE_DIR across restarts)
 # ----------------------------------------------------------------------------------------------------------------------
+_MEM: dict = {}                    # sig -> prepared frame, shared by every session of this app process
+_MEM_LOCK = threading.Lock()
+_MEM_MAX = 4
+
+
 def _store() -> Path | None:
     p = os.environ.get("STORE_DIR")
     if not p:
@@ -62,61 +108,99 @@ def _store() -> Path | None:
         return None
 
 
-@st.cache_data(max_entries=2, show_spinner=False)
-def load_prepared(sig: str, _data: bytes, name: str):
-    """Read + prepare, cached in memory by file signature and on disk in STORE_DIR."""
-    store = _store()
-    f = store / f"{sig}_{ex.VERSION}.pkl" if store else None
+def _pkl(sig) -> Path | None:
+    s = _store()
+    return s / f"{sig}_{ex.VERSION}.pkl" if s else None
+
+
+def _mem_put(sig, d):
+    with _MEM_LOCK:
+        _MEM[sig] = d
+        while len(_MEM) > _MEM_MAX:
+            _MEM.pop(next(iter(_MEM)))
+
+
+def open_saved(sig):
+    """A prepared extract from memory or STORE_DIR, or None."""
+    if sig in _MEM:
+        return _MEM[sig]
+    fr = st.session_state.get("snap_frames", {})
+    if sig in fr:
+        return fr[sig]
+    f = _pkl(sig)
     if f and f.exists():
         try:
-            return pickle.loads(f.read_bytes())
+            d = pickle.loads(f.read_bytes())
+            _mem_put(sig, d)
+            return d
         except Exception:
-            pass
+            return None
+    return None
+
+
+def _timer(fut, bar, label, estimate):
+    """Move a progress bar on elapsed time while a blocking step runs in a thread (the Excel reader cannot report progress)."""
     t0 = time.time()
-    raw = ex.read_edw(_data, name)
-    t1 = time.time()
-    d = ex.prepare(raw)
-    d.attrs["timings"] = {"read": t1 - t0, "prepare": time.time() - t1}
-    d.attrs["source"] = name
-    d.attrs["raw_columns"] = len(raw.columns)
-    if f:
-        try:
-            tmp = f.with_suffix(".tmp")
-            tmp.write_bytes(pickle.dumps(d, protocol=5))
-            tmp.replace(f)
-        except OSError:
-            pass
+    while not fut.done():
+        el = time.time() - t0
+        bar.progress(min(0.95, el / max(estimate, 1)), text=f"{label}: {el:,.0f} s of about {estimate:,.0f} s")
+        time.sleep(0.25)
+    return fut.result()
+
+
+def load_new(data: bytes, name: str, sig: str):
+    """Read, prepare and keep a new extract, showing each stage. Returns the prepared frame."""
+    is_xl = name.lower().endswith((".xlsx", ".xlsm", ".xlsb", ".xls"))
+    mb = len(data) / 1e6
+    t0 = time.time()
+    with st.status(f"Opening {name}", expanded=True) as box:
+        est = ex.excel_seconds(len(data)) if is_xl else max(1.0, mb / 40)
+        st.write(f"Reading {mb:,.0f} MB. Only the {len(ex.USED_COLUMNS)} columns the dashboard uses are read.")
+        bar = st.progress(0.0)
+        with cf.ThreadPoolExecutor(1) as pool:
+            raw = _timer(pool.submit(ex.read_edw, data, name), bar, "Reading", est)
+        t1 = time.time()
+        bar.progress(1.0, text=f"Read {len(raw):,} rows in {t1 - t0:,.0f} s")
+        st.write("Working out values, geocode precision, distance to coast, hazard bands and data-quality checks.")
+        bar2 = st.progress(0.0)
+        d = ex.prepare(raw, progress=lambda m, f=None: bar2.progress(min(float(f or 0), 1.0), text=m))
+        t2 = time.time()
+        d.attrs.update(source=name, raw_columns=len(raw.columns), timings={"read": t1 - t0, "prepare": t2 - t1})
+        fast = ex.to_parquet_bytes(raw) if not name.lower().endswith(".parquet") else None
+        del raw
+        f = _pkl(sig)
+        if f:
+            try:
+                tmp = f.with_suffix(".tmp")
+                tmp.write_bytes(pickle.dumps(d, protocol=5))
+                tmp.replace(f)
+                if fast:
+                    (f.parent / f"{sig}_fast.parquet").write_bytes(fast)
+            except OSError:
+                pass
+        if fast:
+            st.session_state.setdefault("fast", {})[sig] = fast
+        box.update(label=f"Opened {name} in {time.time() - t0:,.0f} s", state="complete", expanded=False)
+    _mem_put(sig, d)
     return d
 
 
-def get_data():
-    ss = st.session_state
-    with st.sidebar:
-        st.markdown("### :material/public: EDW Exposure")
-        up = st.file_uploader("Property EDW extract", type=["xlsx", "xlsm", "csv", "txt", "parquet"], help="The full extract (all columns). CSV or Parquet loads much faster than Excel.",
-                              label_visibility="collapsed")
-    data, name = None, None
-    if up is not None:
-        data, name = up.getvalue(), up.name
-    elif os.environ.get("EDW_PATH") and Path(os.environ["EDW_PATH"]).exists():
-        p = Path(os.environ["EDW_PATH"])
-        data, name = p.read_bytes(), p.name
-    if data is None:
-        return None
-    sig = hashlib.md5(data).hexdigest()
-    try:
-        with st.spinner(f"Reading and preparing {name} - the first load of a large Excel file takes a minute; after that it is cached ..."):
-            d = load_prepared(sig, data, name)
-    except ex.EdwSchemaError as e:
-        st.error(str(e), icon=":material/error:")
-        st.stop()
-    ss["sig"] = sig
+def fast_copy(sig):
+    fc = st.session_state.get("fast", {}).get(sig)
+    if fc is None and _store() and (_store() / f"{sig}_fast.parquet").exists():
+        fc = (_store() / f"{sig}_fast.parquet").read_bytes()
+    return fc
+
+
+def activate(sig, d):
+    """Make an extract the open one. Its id goes in the address (?x=...), so a refresh or a shared link reopens it."""
+    st.session_state["sig"] = sig
+    st.query_params["x"] = sig[:12]
     register_snapshot(sig, d)
-    return d
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# snapshots: every file loaded is kept (in STORE_DIR when it is set, otherwise for this session) so two can be compared
+# snapshots: the list of extracts that can be reopened and compared
 # ----------------------------------------------------------------------------------------------------------------------
 def _meta(sig, d):
     rd = d.attrs.get("report_date")
@@ -158,31 +242,114 @@ def register_snapshot(sig, d):
 
 
 def list_snapshots() -> list:
-    """Known files, newest report date first: this session's plus those saved in STORE_DIR whose prepared copy still exists."""
-    s = _store()
-    allm = {k: v for k, v in _read_index().items() if s and (s / f"{k}_{ex.VERSION}.pkl").exists()}
+    """Known extracts, newest report date first: this session's plus those saved in STORE_DIR whose prepared copy still exists."""
+    allm = {k: v for k, v in _read_index().items() if _pkl(k) and _pkl(k).exists()}
     allm.update(st.session_state.get("snap_meta", {}))
     return sorted(allm.values(), key=lambda m: (m.get("report_date", ""), m.get("loaded", "")), reverse=True)
 
 
-@st.cache_data(max_entries=4, show_spinner=False)
-def _load_pickled(sig: str, version: str):
-    return pickle.loads((_store() / f"{sig}_{version}.pkl").read_bytes())
-
-
 def get_snapshot(sig):
-    fr = st.session_state.get("snap_frames", {})
-    if sig in fr:
-        return fr[sig]
-    return _load_pickled(sig, ex.VERSION)
+    d = open_saved(sig)
+    if d is None:
+        raise FileNotFoundError(sig)
+    return d
+
+
+def _date_long(s):
+    try:
+        t = pd.Timestamp(s)
+        return f"{t.day} {t:%b %Y}"
+    except Exception:
+        return s or "no report date"
 
 
 def snap_label(m):
-    return f"{m.get('report_date') or 'no report date'} · {m['name']} · {m['rows']:,} rows · {ex.fmt_money(m['tiv'])}"
+    return f"{_date_long(m.get('report_date'))}: {m['name']}, {m['rows']:,} buildings, {ex.fmt_money(m['tiv'])}"
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# filters
+# landing: load or reopen an extract
+# ----------------------------------------------------------------------------------------------------------------------
+def landing():
+    st.title("Property exposure")
+    st.markdown("<p class='ex-sub'>Load the Property EDW extract to map the book, find accumulations, check data quality and see what changed since last month.</p>",
+                unsafe_allow_html=True)
+    left, right = st.columns([1.35, 1], gap="large")
+    with left:
+        up = st.file_uploader("Load an EDW extract", type=["xlsx", "xlsm", "csv", "txt", "parquet"], key="land_up",
+                              help="The full Property EDW extract, as Excel, CSV or Parquet.")
+        st.markdown(
+            "<p class='ex-note'>A 130,000-row Excel file takes about 25 seconds the first time. CSV takes about 3 seconds and Parquet about 1. "
+            "After the first load the extract is kept, so it opens instantly from the list on the right.</p>", unsafe_allow_html=True)
+        if up is not None:
+            data = up.getvalue()
+            sig = hashlib.md5(data).hexdigest()
+            d = open_saved(sig)
+            try:
+                d = d if d is not None else load_new(data, up.name, sig)
+            except ex.EdwSchemaError as e:
+                st.error(str(e), icon=":material/error:")
+                return
+            activate(sig, d)
+            st.rerun()
+    with right:
+        st.subheader("Saved extracts")
+        snaps = list_snapshots()
+        if not snaps:
+            st.markdown("<p class='ex-note'>Nothing saved yet. Extracts you load appear here" +
+                        (" and stay available after a restart." if _store() else " for this session. Set STORE_DIR on the server to keep them for good.") + "</p>",
+                        unsafe_allow_html=True)
+        for m in snaps[:8]:
+            c1, c2 = st.columns([4, 1], vertical_alignment="center")
+            c1.markdown(f"<div class='ex-saved'><div><div class='n'>{esc(_date_long(m.get('report_date')))}</div>"
+                        f"<div class='m'>{esc(m['name'])}<br>{m['rows']:,} buildings, {esc(ex.fmt_money(m['tiv']))} TIV</div></div></div>", unsafe_allow_html=True)
+            if c2.button("Open", key=f"open_{m['sig']}", use_container_width=True):
+                d = open_saved(m["sig"])
+                if d is None:
+                    st.error("That saved copy is no longer available. Load the file again.", icon=":material/error:")
+                else:
+                    activate(m["sig"], d)
+                    st.rerun()
+
+
+def current_data():
+    """The active extract, or None (then the landing screen shows). EDW_PATH opens a file on a session's first run."""
+    ss = st.session_state
+    if ss.get("sig"):
+        d = open_saved(ss["sig"])
+        if d is not None:
+            if st.query_params.get("x") != ss["sig"][:12]:
+                st.query_params["x"] = ss["sig"][:12]
+            return d
+        ss.pop("sig", None)
+    want = st.query_params.get("x")
+    if want and not ss.get("x_tried"):
+        ss["x_tried"] = True
+        for m in list_snapshots() + [{"sig": k} for k in list(_MEM)]:
+            if m["sig"].startswith(want):
+                d = open_saved(m["sig"])
+                if d is not None:
+                    activate(m["sig"], d)
+                    return d
+    p = os.environ.get("EDW_PATH")
+    if p and Path(p).exists() and not ss.get("edw_path_done"):
+        ss["edw_path_done"] = True
+        data = Path(p).read_bytes()
+        sig = hashlib.md5(data).hexdigest()
+        d = open_saved(sig)
+        if d is None:
+            try:
+                d = load_new(data, Path(p).name, sig)
+            except ex.EdwSchemaError as e:
+                st.error(str(e), icon=":material/error:")
+                return None
+        activate(sig, d)
+        return d
+    return None
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# filters (sidebar) and the page header
 # ----------------------------------------------------------------------------------------------------------------------
 MAIN_FILTERS = ["Profit centre", "Sales region", "State", "Product", "Segment", "Business"]
 MORE_FILTERS = ["Distribution", "Company", "LOB", "Construction", "TIV band", "Geocode", "Coast band", "Underwriter", "Agent", "Occupancy", "Year built",
@@ -199,26 +366,47 @@ def _options(d, col):
 
 def sidebar_filters(d) -> dict:
     f = {}
+    rd = d.attrs.get("report_date")
     with st.sidebar:
-        st.caption(f"{d.attrs.get('source', '')} · {len(d):,} rows")
+        st.markdown("<div class='ex-brand'>Property exposure</div>", unsafe_allow_html=True)
+        rd_s = f"{rd.day} {rd:%b %Y}" if rd is not None else "not given"
+        st.markdown(f"<div class='ex-ds'><b>{esc(d.attrs.get('source', ''))}</b><br>Report date {esc(rd_s)}"
+                    f"<br>{len(d):,} buildings</div>", unsafe_allow_html=True)
+        if st.button("Change extract", icon=":material/swap_horiz:", use_container_width=True, key="chg"):
+            st.session_state.pop("sig", None)
+            st.session_state["edw_path_done"] = True
+            st.query_params.clear()
+            st.rerun()
+        st.divider()
+        st.markdown("**Filter the book**")
         for c in MAIN_FILTERS:
             f[c] = st.multiselect(ex.DIM_LABEL.get(c, c), _options(d, c), key=f"f_{c}", placeholder="All")
         with st.expander("More filters", icon=":material/tune:"):
             for c in MORE_FILTERS:
                 f[c] = st.multiselect(ex.DIM_LABEL.get(c, c), _options(d, c), key=f"f_{c}", placeholder="All")
             mx = float(d["TIV"].max() or 1)
-            lo, hi = st.select_slider("Location TIV", options=[0, 1e5, 2.5e5, 5e5, 1e6, 2.5e6, 5e6, 1e7, 2.5e7, 5e7, 1e8, max(mx, 1e8 + 1)],
+            lo, hi = st.select_slider("Building TIV", options=[0, 1e5, 2.5e5, 5e5, 1e6, 2.5e6, 5e6, 1e7, 2.5e7, 5e7, 1e8, max(mx, 1e8 + 1)],
                                       value=(0, max(mx, 1e8 + 1)), format_func=lambda v: ex.fmt_money(v) if v < 1e8 + 1 else "Max", key="f_tiv")
             if (lo, hi) != (0, max(mx, 1e8 + 1)):
                 f["tiv"] = (lo, hi)
-            f["precise_only"] = st.toggle("Street / point geocodes only", key="f_precise", help="Leaves out area-level (ZIP / city centroid) geocodes and rows without coordinates.")
-        f["text"] = st.text_input("Search policy, insured or address", key="f_text", placeholder="e.g. WPP2012 or Main St")
-        if st.button("Clear filters", icon=":material/filter_alt_off:", use_container_width=True):
+            f["precise_only"] = st.toggle("Street or point geocodes only", key="f_precise", help="Leaves out area-level (ZIP or city centroid) geocodes and rows without coordinates.")
+        f["text"] = st.text_input("Search policy, insured or address", key="f_text", placeholder="WPP2012 or Main St")
+        if any(v for k, v in f.items()) and st.button("Clear filters", icon=":material/filter_alt_off:", use_container_width=True):
             for k in list(st.session_state):
                 if k.startswith("f_"):
                     del st.session_state[k]
             st.rerun()
     return {k: v for k, v in f.items() if v}
+
+
+def page_header(title, x, f, intro=None):
+    """Title, one line on what the page is for, and the active selection."""
+    st.title(title)
+    if intro:
+        st.markdown(f"<p class='ex-sub'>{intro}</p>", unsafe_allow_html=True)
+    sel = "the whole book" if not f else esc(ex.describe_filters(f))
+    st.markdown(f"<div class='ex-head'><span>Showing <b>{sel}</b></span><span><b>{len(x):,}</b> buildings</span>"
+                f"<span><b>{esc(ex.fmt_money(x['TIV'].sum()))}</b> TIV</span></div>", unsafe_allow_html=True)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -227,9 +415,9 @@ def sidebar_filters(d) -> dict:
 def _theme(ch, height=None):
     if height:
         ch = ch.properties(height=height)
-    return (ch.configure_axis(labelFontSize=11, titleFontSize=11, labelColor=TEXT2, titleColor=TEXT2, gridColor=GRID, domain=False, tickColor=GRID)
+    return (ch.configure_axis(labelFontSize=12, titleFontSize=12, labelColor=TEXT2, titleColor=TEXT2, gridColor=GRID, domain=False, tickColor=GRID)
               .configure_view(stroke=None).configure_legend(labelFontSize=11, titleFontSize=11, orient="top", direction="horizontal", labelColor=TEXT, symbolType="square")
-              .configure(font="Source Sans Pro, Segoe UI, sans-serif"))
+              .configure(font=FONT))
 
 
 def _unit(vmax):
@@ -334,7 +522,7 @@ def kpis(items, per_row=4):
         chunk = items[i:i + per_row]
         cols = st.columns(per_row)
         for c, (label, value, helptext) in zip(cols, chunk):
-            c.metric(label, value, help=helptext, border=True)
+            c.metric(label, value, help=helptext)
 
 
 def md(v) -> str:
@@ -399,51 +587,106 @@ def fit_view(lat, lon):
     return pdk.ViewState(latitude=float((la0 + la1) / 2), longitude=float((lo0 + lo1) / 2), zoom=zoom, pitch=0)
 
 
-TOOLTIP_STYLE = {"backgroundColor": "#ffffff", "color": TEXT, "fontSize": "12px", "border": "1px solid #dfe3e8", "borderRadius": "6px", "padding": "8px 10px",
+TOOLTIP_STYLE = {"backgroundColor": "#ffffff", "color": TEXT, "fontSize": "12.5px", "fontFamily": FONT, "lineHeight": "1.45", "border": "1px solid #dfe3e8", "borderRadius": "6px", "padding": "8px 10px",
                  "boxShadow": "0 2px 8px rgba(0,0,0,.12)"}
 
 
 # ----------------------------------------------------------------------------------------------------------------------
 # pages
 # ----------------------------------------------------------------------------------------------------------------------
+PAGES: dict = {}
+
+
+def _link(key, label, icon=None):
+    if key in PAGES:
+        st.page_link(PAGES[key], label=label, icon=icon)
+
+
 def page_overview(d, x, f):
-    st.header("Portfolio overview")
-    filters_line(f)
     t = ex.totals(x)
-    kpis([("TIV", ex.fmt_money(t["tiv"]), "Building + contents + BI limits"), ("Premium", ex.fmt_money(t["premium"]), "PropertyPremium"),
-          ("Rate per $100", f"{t['rate']:.3f}", "Premium per $100 of TIV"), ("Policies", f"{t['policies']:,}", None),
-          ("Buildings", f"{t['locations']:,}", f"{t['sites']:,} sites (policy + location)"),
-          ("Precise geocode", f"{t['precise']:.0f}% TIV", "Point / parcel or street level"), ("DQ score", f"{t['dq']:.0f}/100", "TIV-weighted; see Data quality")])
+    rd = d.attrs.get("report_date")
     if not len(x):
+        page_header("Overview", x, f)
+        st.info("No buildings match the filters. Clear one or more filters in the sidebar.", icon=":material/filter_alt_off:")
         return
-    c = ex.concentration(x)
-    st.caption(f"Largest state **{c['top_state']}** {c['top_state_pct']:.0f}% of TIV · top 5 states {c['top5_states_pct']:.0f}% · top 10 policies {c['top10_policies_pct']:.1f}% · "
-               f"largest county **{c['top_county']}** {md(c['top_county_tiv'])} · largest building {md(t['largest'])} · state HHI {c['hhi_states']:,.0f}")
+    states = int(x["State"].astype(str).replace("Unknown", np.nan).dropna().nunique())
+    where = "in the selection" if f else ("in " + (f"{states} states" if states > 1 else f"{states} state"))
+    left, right = st.columns([1.05, 1], gap="large")
+    with left:
+        st.markdown(f"<div class='ex-statement'>{esc(ex.fmt_money(t['tiv']))} insured across {t['locations']:,} buildings on {t['policies']:,} policies {where}.</div>",
+                    unsafe_allow_html=True)
+        sub = (f"Report date {rd.day} {rd:%B %Y}. " if rd is not None else "") + f"Premium {ex.fmt_money(t['premium'])}, a rate of {t['rate']:.3f} per $100 of TIV."
+        if f:
+            sub += f" Filtered to {esc(ex.describe_filters(f))}."
+        st.markdown(f"<p class='ex-sub'>{esc(sub)}</p>", unsafe_allow_html=True)
+        c = ex.concentration(x)
+        m1, m2 = st.columns(2)
+        m1.metric("Largest state", f"{c['top_state']} {c['top_state_pct']:.0f}%", help="Share of TIV in the largest state")
+        m2.metric("Ten largest policies", f"{c['top10_policies_pct']:.1f}%", help="Share of TIV")
+        m3, m4 = st.columns(2)
+        m3.metric("Largest building", ex.fmt_money(t["largest"]))
+        m4.metric("Precisely geocoded", f"{t['precise']:.0f}%", help="Share of TIV geocoded to a point, parcel or street")
+    with right:
+        h = ex.hex_cells(x, 4)
+        if len(h):
+            h["colour"] = _ramp(_norm(h["TIV"], "quantile").to_numpy())
+            h["tiv_s"] = h["TIV"].map(ex.fmt_money)
+            layer = (pdk.Layer("H3HexagonLayer", h[["hex", "colour", "Place", "tiv_s", "Locations"]], get_hexagon="hex", get_fill_color="colour", pickable=True,
+                               stroked=False) if ex.HAS_H3 else
+                     pdk.Layer("ColumnLayer", h, get_position=["lon", "lat"], get_fill_color="colour", radius=19000, disk_resolution=6, pickable=True))
+            st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=fit_view(x["Lat"], x["Lon"]), map_style="light",
+                                     tooltip={"html": "<b>{Place}</b><br/>{tiv_s} across {Locations} buildings", "style": TOOLTIP_STYLE}), height=380, use_container_width=True)
+            st.caption("TIV by ~22 km hexagon, lighter to darker by rank. The Map page goes down to single buildings.")
+
+    # what needs attention, in order of what would most mislead a cat model
+    s = ex.dq_summary(x)
+    crit = s[(s["Severity"] == "Critical") & (s["Rows"] > 0)].rename(columns={"TIV affected": "TIV_affected"})
+    area = float(x.loc[x["Geocode"].astype(str) == "Area (ZIP / city)", "TIV"].sum() / max(t["tiv"], 1) * 100)
+    acts = int(x.loc[x["Wind action"] | x["AOP action"], "Policy"].nunique())
+    notes = []
+    for r in crit.head(3).itertuples():
+        notes.append((f"{r.Rows:,} buildings, {ex.fmt_money(r.TIV_affected)} TIV: {r.Check.lower()}.", "dq"))
+    if area >= 5:
+        notes.append((f"{area:.0f}% of TIV is geocoded only to a ZIP or city centroid, so hazard scores and accumulations there are approximate.", "dq"))
+    if acts:
+        notes.append((f"{acts:,} policies are flagged in the EDW for a wind or AOP deductible change.", "actions"))
+    if notes:
+        st.subheader("Needs attention")
+        box, _ = st.columns([1.05, 1], gap="large")
+        with box:
+            for text, page in notes:
+                a, b = st.columns([3.2, 1.3], vertical_alignment="center")
+                a.markdown(f"<p class='ex-note' style='margin:0'>{esc(text)}</p>", unsafe_allow_html=True)
+                with b:
+                    _link(page, "Open Data quality" if page == "dq" else "Open UW actions", ":material/arrow_forward:")
+    st.subheader("Where the TIV is")
     left, right = st.columns(2, gap="large")
     with left:
         dim = st.selectbox("Break down by", ["State", "Profit centre", "Sales region", "Product", "Segment", "Company", "Construction", "Occupancy", "Underwriter", "Agent"],
                            key="ov_dim")
-        meas = st.segmented_control("Measure", ["TIV", "Premium", "Locations", "Policies"], default="TIV", key="ov_meas") or "TIV"
+        meas = st.segmented_control("Measure", ["TIV", "Premium", "Locations", "Policies"], default="TIV", key="ov_meas",
+                                    format_func=lambda m: "Buildings" if m == "Locations" else m) or "TIV"
         bar(ex.top_n(ex.summarize(x, dim), dim, meas, 15), dim, meas)
     with right:
-        dim2 = st.selectbox("Characteristic", ["Year built", "TIV band", "Construction", "Stories", "Floor area", "Sprinklered", "PPC", "Roof age", "Deductible",
-                                               "ITV band", "Geocode", "Coast band", "Business"], key="ov_dim2", format_func=lambda c: ex.DIM_LABEL.get(c, c))
-        s = ex.summarize(x, dim2)
-        bar(s, dim2, "TIV", ordered=dim2 in ex.ORDERED_DIMS, sort_desc=dim2 not in ex.ORDERED_DIMS)
+        dim2 = st.selectbox("Building characteristic", ["Year built", "TIV band", "Construction", "Stories", "Floor area", "Sprinklered", "PPC", "Roof age", "Deductible",
+                                                        "ITV band", "Geocode", "Coast band", "Business"], key="ov_dim2", format_func=lambda c: ex.DIM_LABEL.get(c, c))
+        bar(ex.summarize(x, dim2), dim2, "TIV", ordered=dim2 in ex.ORDERED_DIMS, sort_desc=dim2 not in ex.ORDERED_DIMS)
     st.subheader("Largest policies")
     table(ex.policy_table(x, 25), height=420)
 
 
 def page_map(d, x, f):
-    st.header("Exposure map")
-    filters_line(f)
+    page_header("Map", x, f, "Where the exposure sits. Hexagons add up TIV over an area; points show single buildings.")
     if not x["Has coords"].any():
         st.warning("No rows with usable coordinates in the current selection.", icon=":material/location_off:")
         return
     c1, c2, c3, c4, c5 = st.columns([1.1, 1.2, 1, 1, 1])
     layer = c1.segmented_control("Show", ["Hexagons", "Points"], default="Hexagons", key="mp_layer") or "Hexagons"
-    res = c2.select_slider("Hexagon size", options=list(ex.H3_RES), value=6, format_func=lambda r: f"{ex.H3_RES[r]} (res {r})", key="mp_res",
-                           help="Uber H3 hexagons" if ex.HAS_H3 else "Equal-area hexagons (install h3 for Uber H3)")
+    auto = ex.auto_res(x["Lat"], x["Lon"])
+    res = c2.select_slider("Hexagon size", options=[0] + list(ex.H3_RES), value=0, key="mp_res",
+                           format_func=lambda r: f"Auto, {ex.H3_RES[auto]}" if r == 0 else f"H{r}, {ex.H3_RES[r]}",
+                           help="Uber H3 hexagons. Auto picks a size that suits the selection: H4 for the whole US, H6 (~3 km) for a state, H7-H8 for a city.")
+    res = res or auto
     metric = c3.selectbox("Colour by", ["TIV", "Locations", "Premium", "DQ gap", "% coarse", "Wildfire", "Hail"], key="mp_metric",
                           help="DQ gap = 100 - TIV-weighted DQ score. % coarse = share of TIV geocoded to an area centroid.")
     scale = c4.selectbox("Scale", ["quantile", "sqrt", "log", "linear"], key="mp_scale", help="quantile: each shade holds the same number of hexagons - best for seeing where exposure is")
@@ -461,8 +704,8 @@ def page_map(d, x, f):
         h["wf_s"] = h["Wildfire"].map(lambda v: f"{v:.0f}" if v == v else "not scored")
         h["coast_s"] = h["Coast (mi)"].map(lambda v: f"{v:.1f} mi" if v == v else "over 60 mi")
         h["elev"] = _norm(h["TIV"], "sqrt") * 60000 * (0.5 ** max(res - 4, 0))
-        tip = ("<b>{Place}</b><br/>TIV <b>{tiv_s}</b> · {Locations} buildings · {Policies} policies<br/>Premium {prem_s}<br/>DQ score {dq_s} · coarse geocode {coarse_s}"
-               "<br/>Wildfire {wf_s} · nearest coast {coast_s}")
+        tip = ("<b>{Place}</b><br/>TIV <b>{tiv_s}</b>, {Locations} buildings, {Policies} policies<br/>Premium {prem_s}<br/>DQ score {dq_s}, coarse geocode {coarse_s}"
+               "<br/>Wildfire {wf_s}, nearest coast {coast_s}")
         if ex.HAS_H3:
             layers.append(pdk.Layer("H3HexagonLayer", h[["hex", "colour", "elev", "Place", "tiv_s", "prem_s", "Locations", "Policies", "dq_s", "coarse_s", "wf_s", "coast_s"]],
                                     get_hexagon="hex", get_fill_color="colour", extruded=extrude, get_elevation="elev", elevation_scale=1, pickable=True, stroked=True,
@@ -486,13 +729,13 @@ def page_map(d, x, f):
                            "g": pts["Geocode"].astype(str), "p": pts["Policy"]})
         layers.append(pdk.Layer("ScatterplotLayer", pf, get_position=["lon", "lat"], get_fill_color="c", get_radius="r", radius_units="pixels", radius_scale=1.6,
                                 stroked=True, get_line_color=[255, 255, 255, 200], line_width_min_pixels=0.6, pickable=True, auto_highlight=True))
-        tip = "<b>{n}</b><br/>{a}<br/>TIV <b>{v}</b> · {p}<br/>Geocode: {g}"
+        tip = "<b>{n}</b><br/>{a}<br/>TIV <b>{v}</b>, {p}<br/>Geocode: {g}"
         st.caption("  ".join(f"<span style='color:{cmap[k]}'>●</span> {k}" for k in cmap) + f"  <span style='color:{OTHER}'>●</span> Other", unsafe_allow_html=True)
         if len(x[x["Has coords"]]) > mx:
             st.caption(f"Showing the {mx:,} largest of {int(x['Has coords'].sum()):,} located buildings.")
     st.pydeck_chart(pdk.Deck(layers=layers, initial_view_state=view, map_style="light", tooltip={"html": tip, "style": TOOLTIP_STYLE}), height=640, use_container_width=True)
     if layer == "Hexagons":
-        st.caption(f"{len(h):,} hexagons · colour = {metric} ({scale} scale), light to dark · {'Uber H3' if ex.HAS_H3 else 'equal-area'} resolution {res} ({ex.H3_RES[res]}).")
+        st.caption(f"{len(h):,} {'Uber H3' if ex.HAS_H3 else 'equal-area'} hexagons at H{res} ({ex.H3_RES[res]}), coloured by {metric} ({scale} scale), light to dark.")
         with st.expander("Largest hexagons", icon=":material/table:"):
             table(h[["Place", "TIV", "Locations", "Policies", "Premium", "DQ score", "% coarse", "Wildfire", "Hail", "Coast (mi)", "lat", "lon"]].head(200), pct=("% coarse",))
     nloc = int((~x["Has coords"]).sum())
@@ -510,8 +753,7 @@ def _acc_cached(sig, fkey, radius, top, excl, _x):
 
 
 def page_accumulation(d, x, f):
-    st.header("Accumulation")
-    filters_line(f)
+    page_header("Accumulation", x, f, "The largest concentrations of TIV inside a radius, for terrorism, fire and other single-event scenarios.")
     st.caption("Every located building is tried as the centre of a circle; the table lists the largest circles that do not overlap, so no TIV is counted twice. "
                "Area-level geocodes pile up at centroids and can create false accumulations - the last column shows how much of each circle they make up.")
     c1, c2, c3, c4 = st.columns([1.3, 1, 1, 1.4])
@@ -556,10 +798,10 @@ def page_accumulation(d, x, f):
     inside = x[m]
     st.subheader(f"Within {rlab if rlab != 'Custom' else f'{radius} km'} of {lat0:.4f}, {lon0:.4f}")
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("TIV", ex.fmt_money(inside["TIV"].sum()), border=True)
-    k2.metric("Buildings", f"{len(inside):,}", border=True)
-    k3.metric("Policies", f"{inside['Policy'].nunique():,}", border=True)
-    k4.metric("Terrorism covered", f"{inside.loc[inside['Terror cover'].astype(str) == 'Covered', 'TIV'].sum() / max(inside['TIV'].sum(), 1) * 100:.0f}% TIV", border=True)
+    k1.metric("TIV", ex.fmt_money(inside["TIV"].sum()))
+    k2.metric("Buildings", f"{len(inside):,}")
+    k3.metric("Policies", f"{inside['Policy'].nunique():,}")
+    k4.metric("Terrorism covered", f"{inside.loc[inside['Terror cover'].astype(str) == 'Covered', 'TIV'].sum() / max(inside['TIV'].sum(), 1) * 100:.0f}% TIV")
     near = x[ex.within(x, lat0, lon0, max(radius * 4, 1.0))]
     pts = pd.DataFrame({"lon": near["Lon"], "lat": near["Lat"], "inside": ex.within(near, lat0, lon0, radius, exclude_coarse=excl), "v": near["TIV"].map(ex.fmt_money),
                         "n": near["Insured"].str.slice(0, 40), "g": near["Geocode"].astype(str), "r": np.clip(np.log10(near["TIV"].clip(lower=1)) - 3.6, 0.8, 5.0)})
@@ -602,8 +844,7 @@ def hazard_block(x, key, label):
 
 
 def page_hazards(d, x, f):
-    st.header("Hazards")
-    filters_line(f)
+    page_header("Hazards", x, f, "TIV by hazard, from the scores in the extract and a distance to coast worked out from each building's coordinates.")
     with st.expander("Hazard data coverage", icon=":material/fact_check:", expanded=False):
         ho = ex.hazard_overview(x)
         table(ho.drop(columns=["Supplied in file"]), money=("TIV score 81+",), pct=("% TIV scored", "% TIV missing", "% TIV not scored in state"))
@@ -676,8 +917,7 @@ def page_hazards(d, x, f):
 
 
 def page_dq(d, x, f):
-    st.header("Data quality")
-    filters_line(f)
+    page_header("Data quality", x, f, "What would mislead a cat model, ranked by the TIV it affects, and who can fix it.")
     s = ex.dq_summary(x)
     t = ex.totals(x)
     tot = max(float(x["TIV"].sum()), 1)
@@ -722,8 +962,7 @@ def page_dq(d, x, f):
 
 
 def page_actions(d, x, f):
-    st.header("Underwriting actions")
-    filters_line(f)
+    page_header("Underwriting actions", x, f, "Policies the EDW guidance flags for a wind or AOP deductible change, and buildings insured well below their value.")
     st.caption("From the EDW's own guidance columns (WindHailDedGuidance / WindHailActionNeeded / AOPActionNeeded / NewAOPD) plus insurance-to-value.")
     wa, aa, itv = x[x["Wind action"]], x[x["AOP action"]], x[x["ITV"] < 0.6]
     kpis([("Wind deductible action", f"{wa['Policy'].nunique():,} policies", ex.fmt_money(wa["TIV"].sum()) + " TIV"),
@@ -746,8 +985,7 @@ def page_actions(d, x, f):
 
 
 def page_explore(d, x, f):
-    st.header("Explore")
-    filters_line(f)
+    page_header("Explore", x, f, "Cross any two dimensions, list the largest buildings, or look up one record.")
     t1, t2, t3 = st.tabs([":material/grid_on: Pivot", ":material/leaderboard: Top locations", ":material/search: Record"])
     with t1:
         c1, c2, c3 = st.columns(3)
@@ -774,24 +1012,24 @@ def page_explore(d, x, f):
                     x["Address"].str.contains(q, case=False, regex=False)]
             st.caption(f"{len(hit):,} matching buildings.")
             if len(hit):
-                pick = st.selectbox("Building", hit.index[:200], format_func=lambda i: f"{hit.at[i, 'Policy']} L{int(hit.at[i, 'LocNum'])} B{int(hit.at[i, 'BldgNum'])} · "
-                                                                                         f"{hit.at[i, 'Insured']} · {hit.at[i, 'Address']}, {hit.at[i, 'City']} · {ex.fmt_money(hit.at[i, 'TIV'])}")
+                pick = st.selectbox("Building", hit.index[:200], format_func=lambda i: f"{hit.at[i, 'Policy']} L{int(hit.at[i, 'LocNum'])} B{int(hit.at[i, 'BldgNum'])}, "
+                                                                                         f"{hit.at[i, 'Insured']}, {hit.at[i, 'Address']}, {hit.at[i, 'City']}, {ex.fmt_money(hit.at[i, 'TIV'])}")
                 r = hit.loc[pick]
                 itv_s = "" if pd.isna(r["ITV"]) else f"{r['ITV'] * 100:.0f}%"
                 yb_s = "" if pd.isna(r["YearBuilt"]) else str(int(r["YearBuilt"]))
                 ll_s = "" if pd.isna(r["Lat"]) else f"{r['Lat']:.5f}, {r['Lon']:.5f}"
                 fails = [f"{SEV_TEXT[rr.severity]} {rr.id} {rr.title}" for rr in ex.DQ_RULES if bool(r[rr.col])]
                 a, b, c = st.columns(3)
-                a.markdown(f"**{r['Insured']}**  \n{r['Address']}, {r['City']} {r['State']} {r['ZIP']}  \nPolicy {r['Policy']} · location {int(r['LocNum'])} · building {int(r['BldgNum'])}  \n"
-                           f"{r['Product']} · {r['Segment']} · {r['Business']}  \nUW {r['Underwriter']} · agent {r['Agent']}")
+                a.markdown(f"**{r['Insured']}**  \n{r['Address']}, {r['City']} {r['State']} {r['ZIP']}  \nPolicy {r['Policy']}, location {int(r['LocNum'])}, building {int(r['BldgNum'])}  \n"
+                           f"{r['Product']}, {r['Segment']}, {r['Business']}  \nUW {r['Underwriter']}, agent {r['Agent']}")
                 b.markdown(f"TIV **{md(r['TIV'])}** (building {md(r['Building'])}, contents {md(r['Contents'])}, BI {md(r['BI'])})  \n"
-                           f"Premium {md(r['Premium'])} · ITV {itv_s}  \n"
-                           f"{r['Construction']} · built {yb_s} · {r['Stories']} storeys · sprinklered {r['Sprinklered']} · PPC {r['PPC']}")
+                           f"Premium {md(r['Premium'])}, ITV {itv_s}  \n"
+                           f"{r['Construction']}, built {yb_s}, {r['Stories']} storeys, sprinklered {r['Sprinklered']}, PPC {r['PPC']}")
                 cm = r["Coast miles"]
-                c.markdown(f"Geocode **{r['Geocode']}** ({r['GeoCode raw']}) · {ll_s}  \n"
-                           f"Coast {'over 60' if np.isinf(cm) else ('-' if pd.isna(cm) else f'{cm:.1f}')} miles · wildfire {r['hz_wildfire'] if pd.notna(r['hz_wildfire']) else 'not scored'} · "
-                           f"hail {r['hz_hail'] if pd.notna(r['hz_hail']) else '-'} · tornado {r['hz_tornado'] if pd.notna(r['hz_tornado']) else '-'}  \n"
-                           f"DQ score **{r['DQ score']:.0f}**" + ("  \n" + "  \n".join(fails) if fails else " · no issues"))
+                c.markdown(f"Geocode **{r['Geocode']}** ({r['GeoCode raw']}), {ll_s}  \n"
+                           f"Coast {'over 60' if np.isinf(cm) else ('-' if pd.isna(cm) else f'{cm:.1f}')} miles, wildfire {r['hz_wildfire'] if pd.notna(r['hz_wildfire']) else 'not scored'}, "
+                           f"hail {r['hz_hail'] if pd.notna(r['hz_hail']) else '-'}, tornado {r['hz_tornado'] if pd.notna(r['hz_tornado']) else '-'}  \n"
+                           f"DQ score **{r['DQ score']:.0f}**" + ("  \n" + "  \n".join(fails) if fails else ", no issues"))
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -820,6 +1058,13 @@ def _div_colour(v: np.ndarray, scale="sqrt", alpha=225) -> list:
 def _cmp_cached(sig_b, sig_c, fkey, _b, _c):
     sb, sc = ex.match(_b, _c)
     return sb, sc, ex.compare_totals(_b, _c, sb, sc)
+
+
+@st.cache_data(max_entries=12, show_spinner=False)
+def _cmp_hex_cached(sig_b, sig_c, fkey, res, _b, _c, _sb, _sc):
+    if res == 6:
+        return ex.compare_by(_b, _c, "H6", _sb, _sc)
+    return ex.compare_by(ex.with_hex(_b, res), ex.with_hex(_c, res), f"H{res}", _sb, _sc)
 
 
 @st.cache_data(max_entries=24, show_spinner=False)
@@ -865,7 +1110,7 @@ def movers_chart(s, by, n=12):
         st.info("No change between the two files for this selection.", icon=":material/info:")
         return
     lab_col = "Place" if "Place" in x else by
-    x = x.assign(Area=(x[lab_col].astype(str) + ("  ·" + x[by].astype(str).str[2:9] if by == "H6" else "")))     # H3 ids differ in their first characters
+    x = x.assign(Area=(x[lab_col].astype(str) + ("  [" + x[by].astype(str).str[2:9] + "]" if by == "H6" else "")))     # H3 ids differ in their first characters
     x["Area"] = x["Area"].where(~x["Area"].duplicated(keep=False), x["Area"] + " " + x[by].astype(str).str[-9:])
     div, suf = _unit(float(x["Change"].abs().max()))
     x["v"] = x["Change"] / div
@@ -887,24 +1132,24 @@ def movers_chart(s, by, n=12):
 
 
 def page_compare(d, x, f):
-    st.header("Compare two files")
+    page_header("Compare two extracts", x, f, "What changed between two extracts, building by building: new business, lapses and value changes, and where they happened.")
     snaps = list_snapshots()
-    with st.expander("Add a file to compare with" + ("" if len(snaps) > 1 else " - load the earlier month here"), icon=":material/upload_file:", expanded=len(snaps) < 2):
+    with st.expander("Add an extract to compare with", icon=":material/upload_file:", expanded=len(snaps) < 2):
         up2 = st.file_uploader("Another EDW extract", type=["xlsx", "xlsm", "csv", "txt", "parquet"], key="cmp_up", label_visibility="collapsed")
         if up2 is not None:
             data2 = up2.getvalue()
             sig2 = hashlib.md5(data2).hexdigest()
             if sig2 not in st.session_state.get("snap_frames", {}):
                 try:
-                    with st.spinner(f"Reading and preparing {up2.name} ..."):
-                        register_snapshot(sig2, load_prepared(sig2, data2, up2.name))
+                    d2 = open_saved(sig2)
+                    register_snapshot(sig2, d2 if d2 is not None else load_new(data2, up2.name, sig2))
                 except ex.EdwSchemaError as e:
                     st.error(str(e), icon=":material/error:")
                 snaps = list_snapshots()
-        st.caption("Every file loaded is kept " + ("in STORE_DIR, so earlier months stay available after a restart." if _store() else
-                                                    "for this session only. Set STORE_DIR on Posit Connect to keep a monthly history."))
+        st.caption("Every extract loaded is kept " + ("on the server, so earlier months stay available after a restart." if _store() else
+                                                       "for this session only. Set STORE_DIR on Posit Connect to keep a monthly history."))
     if len(snaps) < 2:
-        st.info("Load a second extract (for example last month's) to see what has changed.", icon=":material/compare_arrows:")
+        st.info("Load a second extract, for example last month's, to see what has changed.", icon=":material/compare_arrows:")
         return
     sigs = [m["sig"] for m in snaps]
     lab = {m["sig"]: snap_label(m) for m in snaps}
@@ -923,13 +1168,12 @@ def page_compare(d, x, f):
         st.error(f"A saved copy could not be opened ({type(e).__name__}). Load that file again with 'Add a file to compare with'.", icon=":material/error:")
         return
     B, C = B0[ex.filter_mask(B0, f)], C0[ex.filter_mask(C0, f)]
-    filters_line(f)
     if f:
-        st.caption("The sidebar filters are applied to both files.")
+        st.caption("The sidebar filters apply to both extracts.")
     fkey = hashlib.md5(json.dumps(f, sort_keys=True, default=str).encode()).hexdigest()
     with st.spinner("Matching buildings ..."):
         sb, sc, t = _cmp_cached(sig_b, sig_c, fkey, B, C)
-    kpis([("TIV change", ("+" if t["change"] >= 0 else "") + ex.fmt_money(t["change"]), f"{t['change_pct']:+.1f}% · {ex.fmt_money(t['base_tiv'])} → {ex.fmt_money(t['cur_tiv'])}"),
+    kpis([("TIV change", ("+" if t["change"] >= 0 else "") + ex.fmt_money(t["change"]), f"{t['change_pct']:+.1f}%, {ex.fmt_money(t['base_tiv'])} → {ex.fmt_money(t['cur_tiv'])}"),
           ("New business", "+" + ex.fmt_money(t["new_tiv"]), f"{t['new_n']:,} buildings in the current file only"),
           ("Lapsed", ex.fmt_money(t["lapsed_tiv"]), f"{t['lapsed_n']:,} buildings in the baseline only"),
           ("Value change (continuing)", ("+" if t["up_tiv"] + t["down_tiv"] >= 0 else "") + ex.fmt_money(t["up_tiv"] + t["down_tiv"]),
@@ -941,9 +1185,13 @@ def page_compare(d, x, f):
     st.markdown("**Where the change came from**")
     waterfall(t)
     if True:
-        st.markdown("**Change by H6 hexagon (~3 km)**")
-        h = _cmp_by_cached(sig_b, sig_c, fkey, "H6", B, C, sb, sc)
-        m1, m2, m3 = st.columns([1, 1, 1.4])
+        st.markdown("**Change by hexagon**")
+        auto = ex.auto_res(C["Lat"], C["Lon"])
+        m0, m1, m2, m3 = st.columns([1, 1, 1, 1.3])
+        hres = m0.selectbox("Hexagon size", [0, 4, 5, 6, 7, 8], key="cmp_res",
+                            format_func=lambda r: f"Auto, H{auto} ({ex.H3_RES[auto]})" if r == 0 else f"H{r}, {ex.H3_RES[r]}") or auto
+        h = _cmp_hex_cached(sig_b, sig_c, fkey, hres, B, C, sb, sc)
+        hcol = f"H{hres}"
         metric = m1.selectbox("Colour by", ["Change", "% change", "New business", "Lapsed", "Value change"], key="cmp_metric")
         cscale = m2.selectbox("Shading", ["rank", "sqrt", "linear"], key="cmp_scale", help="rank: shade by how big the change is compared with other hexagons - small changes still show")
         min_b = m3.select_slider("Smallest baseline for % change", [0, 1e6, 5e6, 1e7, 5e7], value=5e6, format_func=ex.fmt_money, key="cmp_min",
@@ -954,22 +1202,23 @@ def page_compare(d, x, f):
         for c in ("Baseline TIV", "Current TIV", "Change", "New business", "Lapsed", "Value change"):
             hv[c.replace(" ", "_") + "_s"] = hv[c].map(ex.fmt_money)
         hv["pct_s"] = hv["% change"].map(lambda v: f"{v:+.1f}%" if v == v else "new area")
-        tip = ("<b>{Place}</b><br/>Change <b>{Change_s}</b> ({pct_s})<br/>{Baseline_TIV_s} → {Current_TIV_s}<br/>New {New_business_s} · lapsed {Lapsed_s} · "
+        tip = ("<b>{Place}</b><br/>Change <b>{Change_s}</b> ({pct_s})<br/>{Baseline_TIV_s} → {Current_TIV_s}<br/>New {New_business_s}, lapsed {Lapsed_s}, "
                "value {Value_change_s}<br/>{Baseline buildings} → {Current buildings} buildings")
-        keep = ["H6", "Place", "colour", "lat", "lon", "Baseline buildings", "Current buildings"] + [c for c in hv.columns if c.endswith("_s")]
+        keep = [hcol, "Place", "colour", "lat", "lon", "Baseline buildings", "Current buildings"] + [c for c in hv.columns if c.endswith("_s")]
         hv = hv[keep]
         if ex.HAS_H3:
-            layer = pdk.Layer("H3HexagonLayer", hv, get_hexagon="H6", get_fill_color="colour", pickable=True, stroked=True, get_line_color=[255, 255, 255, 120],
+            layer = pdk.Layer("H3HexagonLayer", hv, get_hexagon=hcol, get_fill_color="colour", pickable=True, stroked=True, get_line_color=[255, 255, 255, 120],
                               line_width_min_pixels=0.4, auto_highlight=True)
         else:
-            layer = pdk.Layer("ColumnLayer", hv, get_position=["lon", "lat"], get_fill_color="colour", radius=2700, disk_resolution=6, pickable=True)
+            layer = pdk.Layer("ColumnLayer", hv, get_position=["lon", "lat"], get_fill_color="colour", disk_resolution=6, pickable=True,
+                              radius={4: 19000, 5: 7300, 6: 2700, 7: 1000, 8: 400}.get(hres, 2700))
         st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=fit_view(C["Lat"], C["Lon"]), map_style="light", tooltip={"html": tip, "style": TOOLTIP_STYLE}),
                         height=560, use_container_width=True)
         st.caption("<span style='color:#9e1c1c'>■</span> more exposure  <span style='color:#bdbdbd'>■</span> no change  <span style='color:#0e3d7e'>■</span> less exposure"
-                   f" · darker = bigger change ({cscale} shading) · {len(h):,} hexagons.", unsafe_allow_html=True)
+                   f", darker = bigger change ({cscale} shading). {len(h):,} hexagons at H{hres}; zoom in for detail.", unsafe_allow_html=True)
     st.subheader("Which areas are growing and shrinking")
     by = st.selectbox("Area or group", ex.COMPARE_DIMS, format_func=lambda c: {"H6": "H6 hexagon (~3 km)", **ex.DIM_LABEL}.get(c, c), key="cmp_by")
-    s = h if by == "H6" else _cmp_by_cached(sig_b, sig_c, fkey, by, B, C, sb, sc)
+    s = (h if hres == 6 else _cmp_hex_cached(sig_b, sig_c, fkey, 6, B, C, sb, sc)) if by == "H6" else _cmp_by_cached(sig_b, sig_c, fkey, by, B, C, sb, sc)
     movers_chart(s, by)
     show = s.drop(columns=[c for c in ("lat", "lon") if c in s.columns]).rename(columns={"H6": "H6 hexagon"})
     tabs = st.tabs([":material/trending_up: Increasing", ":material/trending_down: Decreasing", ":material/table: All"])
@@ -992,14 +1241,15 @@ def page_compare(d, x, f):
         dqc = ex.dq_compare(B, C)
         dqc["Severity"] = dqc["Severity"].map(SEV_TEXT)
         tb, tc = ex.totals(B), ex.totals(C)
-        st.caption(f"TIV-weighted DQ score {tb['dq']:.0f} → {tc['dq']:.0f} · precise geocode {tb['precise']:.0f}% → {tc['precise']:.0f}% of TIV")
+        st.caption(f"TIV-weighted DQ score {tb['dq']:.0f} → {tc['dq']:.0f}, precise geocode {tb['precise']:.0f}% → {tc['precise']:.0f}% of TIV")
         table(dqc, money=(), pct=("Baseline % TIV", "Current % TIV"))
 
 
 def page_about(d, x, f):
-    st.header("Definitions and assumptions")
-    st.caption(f"Engine {ex.VERSION} ({ex.VERSION_DATE}) · {'Uber H3' if ex.HAS_H3 else 'equal-area'} hexagons · source {d.attrs.get('source', '')} "
-               f"({d.attrs.get('raw_columns', '?')} columns)" + (f" · read {d.attrs['timings']['read']:.1f}s, prepared {d.attrs['timings']['prepare']:.1f}s" if d.attrs.get("timings") else ""))
+    st.title("Definitions")
+    st.markdown("<p class='ex-sub'>How each figure is worked out, every data-quality check, and the assumptions to confirm.</p>", unsafe_allow_html=True)
+    st.caption(f"Engine {ex.VERSION} ({ex.VERSION_DATE}), {'Uber H3' if ex.HAS_H3 else 'equal-area'} hexagons, source {d.attrs.get('source', '')} "
+               f"({d.attrs.get('raw_columns', '?')} columns)" + (f", read {d.attrs['timings']['read']:.1f}s, prepared {d.attrs['timings']['prepare']:.1f}s" if d.attrs.get("timings") else ""))
     table(pd.DataFrame(ex.DEFINITIONS, columns=["Item", "Definition"]), money=())
     st.subheader("Data quality checks")
     table(pd.DataFrame([{"ID": r.id, "Area": r.area, "Severity": SEV_TEXT[r.severity], "Check": r.title, "Why it matters": r.why} for r in ex.DQ_RULES]), money=())
@@ -1013,30 +1263,39 @@ def page_about(d, x, f):
 # main
 # ----------------------------------------------------------------------------------------------------------------------
 def main():
-    d = get_data()
+    d = current_data()
     if d is None:
-        st.title("EDW Exposure")
-        st.info("Load the full Property EDW extract in the sidebar (Excel, CSV or Parquet). Every column of the extract is used; "
-                "the first load of a 130k-row Excel file takes about a minute, then it is cached.", icon=":material/upload_file:")
-        st.stop()
+        with st.sidebar:
+            st.markdown("<div class='ex-brand'>Property exposure</div>", unsafe_allow_html=True)
+            st.markdown("<div class='ex-ds'>No extract open.</div>", unsafe_allow_html=True)
+        st.navigation([st.Page(landing, title="Property exposure", icon=":material/public:", default=True)], position="hidden").run()
+        return
     f = sidebar_filters(d)
     x = d[ex.filter_mask(d, f)]
+    sig = st.session_state.get("sig")
     with st.sidebar:
-        st.caption(f"**{len(x):,}** of {len(d):,} buildings · {md(x['TIV'].sum())} TIV")
-        if st.button("Summary workbook", icon=":material/table_view:", use_container_width=True, help="Every summary for the current filters"):
+        st.divider()
+        st.markdown(f"<div class='ex-ds'><b>{len(x):,}</b> of {len(d):,} buildings selected<br><b>{esc(ex.fmt_money(x['TIV'].sum()))}</b> TIV</div>", unsafe_allow_html=True)
+        if st.button("Summary workbook", icon=":material/table_view:", use_container_width=True, help="Every summary for the current selection, in one Excel file"):
             st.session_state["wb"] = ex.summary_workbook(x, ex.describe_filters(f))
         if st.session_state.get("wb"):
             st.download_button("Download workbook", st.session_state["wb"], "edw_exposure_summary.xlsx", icon=":material/download:", use_container_width=True)
-    pages = [st.Page(lambda: page_overview(d, x, f), title="Overview", icon=":material/dashboard:", url_path="overview", default=True),
-             st.Page(lambda: page_map(d, x, f), title="Map", icon=":material/map:", url_path="map"),
-             st.Page(lambda: page_accumulation(d, x, f), title="Accumulation", icon=":material/radar:", url_path="accumulation"),
-             st.Page(lambda: page_hazards(d, x, f), title="Hazards", icon=":material/storm:", url_path="hazards"),
-             st.Page(lambda: page_dq(d, x, f), title="Data quality", icon=":material/rule:", url_path="data-quality"),
-             st.Page(lambda: page_actions(d, x, f), title="UW actions", icon=":material/assignment_late:", url_path="actions"),
-             st.Page(lambda: page_compare(d, x, f), title="Compare", icon=":material/compare_arrows:", url_path="compare"),
-             st.Page(lambda: page_explore(d, x, f), title="Explore", icon=":material/travel_explore:", url_path="explore"),
-             st.Page(lambda: page_about(d, x, f), title="Definitions", icon=":material/menu_book:", url_path="definitions")]
-    st.navigation(pages, position="top").run()
+        fc = fast_copy(sig)
+        if fc:
+            st.download_button(f"Fast copy, {len(fc) / 1e6:,.0f} MB", fc, Path(d.attrs.get("source", "edw")).stem + "_fast.parquet", icon=":material/bolt:",
+                               use_container_width=True, help="The columns the dashboard uses, as Parquet. Load it next time instead of the Excel file: it opens in about a second.")
+    pages = {"overview": st.Page(lambda: page_overview(d, x, f), title="Overview", icon=":material/dashboard:", url_path="overview", default=True),
+             "map": st.Page(lambda: page_map(d, x, f), title="Map", icon=":material/map:", url_path="map"),
+             "hazards": st.Page(lambda: page_hazards(d, x, f), title="Hazards", icon=":material/storm:", url_path="hazards"),
+             "accumulation": st.Page(lambda: page_accumulation(d, x, f), title="Accumulation", icon=":material/radar:", url_path="accumulation"),
+             "compare": st.Page(lambda: page_compare(d, x, f), title="Compare", icon=":material/compare_arrows:", url_path="compare"),
+             "dq": st.Page(lambda: page_dq(d, x, f), title="Data quality", icon=":material/rule:", url_path="data-quality"),
+             "actions": st.Page(lambda: page_actions(d, x, f), title="UW actions", icon=":material/assignment_late:", url_path="actions"),
+             "explore": st.Page(lambda: page_explore(d, x, f), title="Explore", icon=":material/travel_explore:", url_path="explore"),
+             "about": st.Page(lambda: page_about(d, x, f), title="Definitions", icon=":material/menu_book:", url_path="definitions")}
+    PAGES.clear()
+    PAGES.update(pages)
+    st.navigation(list(pages.values()), position="top").run()
 
 
 main()

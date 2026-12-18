@@ -7,8 +7,9 @@ Streamlit front end, with all the calculations in a separate engine that has no 
 |---|---|
 | `edw_exposure_app.py` | The Streamlit app (entry point): Overview, Map, Accumulation, Hazards, Data quality, UW actions, Compare, Explore, Definitions |
 | `edw_exposure.py` | The engine: reading, `prepare()`, 25 data-quality checks, distance to coast, accumulation, H3 hexagons, summaries |
+| `static/` | Barlow fonts (woff2, SIL OFL) used by the theme |
 | `edw_geo.npz` | Natural Earth 1:10m ocean coastline (densified to ~0.75 km) and US state bounding boxes, 1.7 MB |
-| `test_edw_exposure.py` | pytest suite (15 tests) |
+| `test_edw_exposure.py` | pytest suite (17 tests) |
 | `make_synthetic_edw.py` | Builds a realistic full-schema test file with known, recorded data problems |
 | `make_prior_month.py` | Builds a "last month" file from it with known movements (new, lapsed, renewals, FL up, IL down, re-geocodes), to test Compare |
 | `make_geo.py` | Rebuilds `edw_geo.npz` from Natural Earth GeoJSON |
@@ -28,6 +29,24 @@ After the first load, the prepared file is cached in memory, and also in `STORE_
 On Posit Connect, deploy this folder (`edw_exposure/`) as its own content item; it has its own `manifest.json`. Variables (optional):
 - `EDW_PATH`: a file to load on start, so nobody has to upload it.
 - `STORE_DIR`: a folder that survives restarts, used for the cache.
+
+## Loading speed
+
+A 116 MB, 130k-row `.xlsx` with all 233 columns now opens in about **28 s** (previously about 45 s), and uses far less memory:
+- Only the 88 columns the dashboard uses are read (`USED_COLUMNS`). The rows are streamed from the Rust `calamine` reader and the other ~145 columns never become Python objects. That cuts the read from 32 s to about 19-22 s and avoids the multi-GB memory spike that `pandas.read_excel` caused.
+- Text cleaning runs on each distinct value instead of every row, which takes `prepare()` from 10-11 s down to 5-6 s.
+- The loading screen shows each stage with a timer, so a long Excel read never looks stuck.
+- Every extract is prepared only once. It is kept in memory for every session and, with `STORE_DIR` set, on disk as well, so reopening it from **Saved extracts** is instant and survives restarts. The open extract is also kept in the address (`?x=...`), so a refresh or a shared link reopens it.
+- After an Excel load, the sidebar offers a **fast copy**: a Parquet file of about 13 MB with the columns used. Load that next time and it opens in about a second. Exporting CSV or Parquet straight from SQL Server gives the same speed.
+
+The upload itself (116 MB from the browser to the server) depends on the network. Parquet is about 6x smaller than xlsx, which is another reason to use the fast copy.
+
+## Look and flow
+
+- Flow: landing page (load a file, or reopen a saved extract) → Overview → the analysis pages. The navigation follows the order you would work in: Overview, Map, Hazards, Accumulation, Compare, Data quality, UW actions, Explore, Definitions.
+- The Overview opens with one sentence summing up the book, a hexagon map next to it, and a short **Needs attention** list (critical data problems, centroid geocodes, flagged policies) that links straight to the page that deals with each one.
+- Every page starts with its title, one line on what it is for, and the current selection.
+- Styling: AmTrust navy sidebar, white page, hairline rules instead of card boxes, figures in a ledger. The type is **Barlow** (based on US highway signage lettering) for text and **Barlow Semi Condensed** with tabular numerals for headings and figures. The fonts are bundled in `static/` under the SIL Open Font License, so no internet connection is needed. Chart colours use a colour-blind-checked palette: one blue for magnitude, red / blue for up / down, grey for unknown.
 
 ## How the full extract is read
 
